@@ -29,8 +29,11 @@ pub(crate) fn interactions_endpoint(base_url: &str) -> Result<reqwest::Url, Spee
 /// headerless 16-bit PCM, so every chunk of a session is one unary
 /// request whose bytes feed the session directly.
 pub(crate) fn request_body(model: &str, voice: &str, text: &str, sample_rate_hz: u32) -> Vec<u8> {
+    // Stateless: the Interactions API stores interaction objects by
+    // default, synthesized text included.
     let body = json!({
         "model": model,
+        "store": false,
         "input": [{
             "type": "user_input",
             "content": [{ "type": "text", "text": text }],
@@ -60,8 +63,17 @@ pub(crate) fn parse_audio(body: &[u8]) -> Result<Vec<u8>, SpeechError> {
     if value.get("error").is_some() {
         return Err(protocol("the service reported an error"));
     }
-    if value["status"].as_str() == Some("failed") {
-        return Err(protocol("the synthesis failed"));
+    match value["status"].as_str() {
+        None | Some("completed") => {}
+        Some("failed") => return Err(protocol("the synthesis failed")),
+        Some(other) => {
+            let other: String = other
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(32)
+                .collect();
+            return Err(protocol(format!("the response status is {other}")));
+        }
     }
     let mut pcm = Vec::new();
     let mut blocks = 0_usize;
@@ -117,6 +129,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(body["model"], "gemini-3.8-flash-tts");
+        assert_eq!(body["store"], false, "interactions are not stored");
         assert_eq!(body["input"][0]["type"], "user_input");
         assert_eq!(body["input"][0]["content"][0]["text"], "Hi \"there\"");
         assert_eq!(body["response_format"]["mime_type"], "audio/l16");
@@ -137,6 +150,12 @@ mod tests {
         );
         assert_eq!(parse_audio(body.as_bytes()).unwrap(), [1, 2, 3]);
         assert!(parse_audio(br#"{"steps":[]}"#).is_err());
+        // An unfinished status is not a success, even with audio.
+        let unfinished = format!(
+            r#"{{"status":"incomplete","steps":[{{"content":[{{"type":"audio","data":"{}"}}]}}]}}"#,
+            bytes(&[1, 2])
+        );
+        assert!(parse_audio(unfinished.as_bytes()).is_err());
         assert!(parse_audio(br#"{"steps":[{"content":[{"type":"audio","data":"!!"}]}]}"#).is_err());
         assert!(parse_audio(br#"{"error":{"code":400}}"#).is_err());
         assert!(parse_audio(b"nope").is_err());

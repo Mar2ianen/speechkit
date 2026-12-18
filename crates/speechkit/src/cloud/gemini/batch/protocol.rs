@@ -49,8 +49,11 @@ pub(crate) fn request_body(
     if smart {
         config.insert("mode".into(), json!("smart"));
     }
+    // Stateless: the Interactions API stores interaction objects by
+    // default, audio included.
     let mut body = json!({
         "model": model,
+        "store": false,
         "input": [{
             "type": "audio",
             "data": base64::engine::general_purpose::STANDARD.encode(wav),
@@ -79,8 +82,17 @@ pub(crate) fn parse_text(body: &[u8]) -> Result<String, SpeechError> {
     if value.get("error").is_some() {
         return Err(protocol("the service reported an error"));
     }
-    if value["status"].as_str() == Some("failed") {
-        return Err(protocol("the transcription failed"));
+    match value["status"].as_str() {
+        None | Some("completed") => {}
+        Some("failed") => return Err(protocol("the transcription failed")),
+        Some(other) => {
+            let other: String = other
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(32)
+                .collect();
+            return Err(protocol(format!("the response status is {other}")));
+        }
     }
     if let Some(text) = value["output_text"].as_str() {
         return Ok(text.trim().to_owned());
@@ -148,6 +160,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(body["model"], "gemini-transcribe-1");
+        assert_eq!(body["store"], false, "interactions are not stored");
         assert_eq!(body["input"][0]["type"], "audio");
         assert_eq!(body["input"][0]["mime_type"], "audio/wav");
         assert_eq!(
@@ -197,6 +210,8 @@ mod tests {
             b"nope".as_slice(),
             br#"{"error":{"code":400}}"#.as_slice(),
             br#"{"status":"failed"}"#.as_slice(),
+            // An unfinished status is not a success, even with text.
+            br#"{"status":"incomplete","output_text":"hi"}"#.as_slice(),
             br"{}".as_slice(),
         ] {
             assert!(

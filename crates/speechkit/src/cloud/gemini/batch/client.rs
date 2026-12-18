@@ -20,6 +20,11 @@ use crate::cloud::{CloudRuntime, gemini::GEMINI_API, http::transport};
 /// Bytes of a PCM16 WAV header.
 const WAV_HEADER: usize = 44;
 
+/// The largest request body sent, base64 and JSON overhead included:
+/// the WAV cap below base64-expands past it, so the encoded size is
+/// checked on the body built for the wire, before anything is sent.
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
 /// Settings for [`GeminiTranscribe`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -106,15 +111,17 @@ struct Inner {
 /// Batch transcription through the Gemini Interactions API.
 ///
 /// - As an [`AsrBackend`], it buffers a whole session and uploads it at
-///   the end, as one segment. The service returns no word timestamps or
-///   speaker labels to this backend, and no partial results: the whole
-///   upload finishes before any text exists.
+///   the end, as one segment. Word annotations the service returns are
+///   not exposed: the segment spans the whole upload, with no word
+///   timestamps or speaker labels, and there are no partial results
+///   because the whole upload finishes before any text exists.
 /// - As an [`OfflineRecognizer`], wrapped in a `VadBackend`, it uploads
 ///   each detected utterance on its own.
 ///
-/// Audio is sent inline as a 16 kHz PCM16 WAV, so no file is created on
-/// the service and nothing is left behind when a request fails. A
-/// session's hints go out as the custom vocabulary.
+/// Audio is sent inline as a 16 kHz PCM16 WAV with `store: false`, so
+/// no file is created on the service and the interaction object is not
+/// retained there either. A session's hints go out as the custom
+/// vocabulary.
 #[derive(Clone)]
 pub struct GeminiTranscribe {
     inner: Arc<Inner>,
@@ -188,6 +195,12 @@ impl GeminiTranscribe {
         let config = &inner.config;
         let language = language.or(config.language.as_deref());
         let body = protocol::request_body(&config.model, &wav, language, hints, config.smart);
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(SpeechError::InvalidInput(format!(
+                "the encoded request is {} bytes, over the {MAX_REQUEST_BYTES}-byte limit",
+                body.len()
+            )));
+        }
         let request = inner
             .client
             .post(inner.url.clone())

@@ -71,7 +71,9 @@ pub struct GeminiSpeechConfig {
     /// prebuilt voices, `Kore` first. Custom voice IDs the service
     /// issued (`voice_...`) may be listed here too.
     pub voices: Vec<Voice>,
-    /// The rate of the PCM the service returns. Default: 24 kHz.
+    /// The rate of the PCM the service returns. Default: 24 kHz, the
+    /// rate `audio/l16` is returned at; the service rejects other
+    /// rates for this format.
     pub sample_rate: SampleRate,
     /// The limit for one whole request. Default: 30 s.
     pub timeout: Duration,
@@ -133,7 +135,8 @@ struct Inner {
 /// audio is fed to the session once the response arrives, in slices:
 /// synthesis does not stream, so `streams_audio` is false and a session
 /// hears a chunk all at once. The service has no speed control, so a
-/// speed other than 1.0 is rejected.
+/// speed other than 1.0 is rejected. Requests are stateless
+/// (`store: false`): the service does not retain them.
 #[derive(Clone)]
 pub struct GeminiSpeech {
     inner: Arc<Inner>,

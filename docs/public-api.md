@@ -4,7 +4,7 @@ speechkit is a Rust library for speech recognition (ASR) and speech
 synthesis (TTS). It covers:
 
 - local models (sherpa-onnx);
-- cloud services (OpenAI and DashScope);
+- cloud services (OpenAI, DashScope, and Gemini);
 - microphones and speakers;
 - an OpenAI-compatible HTTP server.
 

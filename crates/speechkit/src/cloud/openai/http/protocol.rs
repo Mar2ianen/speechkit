@@ -28,25 +28,7 @@ pub(crate) fn endpoint(base_url: &str) -> Result<Url, SpeechError> {
 }
 
 /// `base_url` with `path` appended, under the same rules as [`endpoint`].
-pub(crate) fn endpoint_for(base_url: &str, path: &str) -> Result<Url, SpeechError> {
-    let invalid = |why: &str| SpeechError::InvalidInput(format!("invalid API base URL: {why}"));
-    let mut url = Url::parse(base_url).map_err(|_| invalid("not a URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err(invalid("use an http:// or https:// URL with a host"));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(invalid("credentials belong in the API key, not the URL"));
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(invalid("remove the query and fragment"));
-    }
-    let root = url.path().trim_end_matches('/').to_owned();
-    if root.ends_with(&format!("/{path}")) {
-        return Err(invalid("give the API root, without the endpoint path"));
-    }
-    url.set_path(&format!("{root}/{path}"));
-    Ok(url)
-}
+pub(crate) use crate::cloud::http::endpoint_for;
 
 /// The multipart form for one upload. The answer is JSON, or with
 /// `stream` server-sent events: `transcript.text.delta` events, then
@@ -104,24 +86,7 @@ pub(crate) fn parse_error(status: u16, body: &[u8]) -> SpeechError {
 }
 
 /// [`parse_error`] for another OpenAI endpoint, named `backend`.
-pub(crate) fn parse_error_for(backend: &str, status: u16, body: &[u8]) -> SpeechError {
-    let retryable = matches!(status, 408 | 429 | 500..=599);
-    let mut message = format!("HTTP {status}");
-    if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        let error = &value["error"];
-        for key in ["type", "code"] {
-            if let Some(text) = error.get(key).and_then(Value::as_str) {
-                let text: String = text
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                    .take(64)
-                    .collect();
-                message = format!("{message} {key}={text}");
-            }
-        }
-    }
-    SpeechError::backend(backend, retryable, message)
-}
+pub(crate) use crate::cloud::http::parse_error_for;
 
 /// One server-sent event.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

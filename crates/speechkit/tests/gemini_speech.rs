@@ -1,0 +1,250 @@
+//! Gemini speech synthesis against a local mock server, with no
+//! network access.
+#![cfg(feature = "gemini")]
+#![expect(clippy::unwrap_used, reason = "test helpers fail the calling test")]
+
+use std::{sync::Arc, time::Duration};
+
+use base64::Engine as _;
+use speechkit::cloud::{CloudRuntime, GeminiSpeech, GeminiSpeechConfig};
+use speechkit::{
+    SampleRate, Secret, SpeechError,
+    tts::{TtsEngine, TtsOptions},
+};
+use speechkit_testkit::{contract::tts::run_tts_contract, secs};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_partial_json, header, method, path},
+};
+
+/// A mock server on its own runtime, since the backend blocks on its own.
+struct Server {
+    runtime: tokio::runtime::Runtime,
+    mock: MockServer,
+}
+
+impl Server {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mock = runtime.block_on(MockServer::start());
+        Self { runtime, mock }
+    }
+
+    fn mount(&self, mock: Mock) {
+        self.runtime.block_on(mock.mount(&self.mock));
+    }
+
+    fn url(&self) -> String {
+        format!("{}/v1beta", self.mock.uri())
+    }
+}
+
+/// `seconds` of a 440 Hz tone at 24 kHz, as PCM16 bytes.
+fn pcm(seconds: f32) -> Vec<u8> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "short, positive durations"
+    )]
+    let frames = (24_000.0 * seconds) as usize;
+    (0..frames)
+        .flat_map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "small indices")]
+            let t = i as f32 / 24_000.0;
+            #[expect(clippy::cast_possible_truncation, reason = "amplitude is bounded")]
+            let value = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+            value.to_le_bytes()
+        })
+        .collect()
+}
+
+/// An Interactions response carrying `seconds` of PCM16 audio.
+fn audio_body(seconds: f32) -> String {
+    let data = base64::engine::general_purpose::STANDARD.encode(pcm(seconds));
+    format!(
+        r#"{{"status":"completed","steps":[{{"type":"model_output","content":[{{"type":"audio","data":"{data}"}}]}}]}}"#
+    )
+}
+
+fn engine(url: &str) -> TtsEngine {
+    let config =
+        GeminiSpeechConfig::new("gemini-3.8-flash-tts", Arc::new(Secret::new("AIza-test")))
+            .with_endpoint(url);
+    let backend = GeminiSpeech::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
+    TtsEngine::new(backend)
+}
+
+fn interactions() -> wiremock::MockBuilder {
+    Mock::given(method("POST")).and(path("/v1beta/interactions"))
+}
+
+#[test]
+fn contract_suite_offline() {
+    let server = Server::start();
+    server.mount(
+        interactions().respond_with(ResponseTemplate::new(200).set_body_string(audio_body(0.2))),
+    );
+    let url = server.url();
+    run_tts_contract(|| engine(&url));
+}
+
+#[test]
+fn sends_the_request_and_decodes_the_audio() {
+    let server = Server::start();
+    server.mount(
+        interactions()
+            .and(header("x-goog-api-key", "AIza-test"))
+            .and(body_partial_json(serde_json::json!({
+                "model": "gemini-3.8-flash-tts",
+                "response_format": {"type": "audio", "mime_type": "audio/l16", "sample_rate": 24000},
+                "generation_config": {"speech_config": [{"voice": "Kore"}]},
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(audio_body(0.5))),
+    );
+    let audio = engine(&server.url())
+        .synthesize("Hello there.", TtsOptions::default(), secs(60))
+        .unwrap();
+    assert_eq!(audio.sample_rate, SampleRate::HZ_24000);
+    assert_eq!(audio.samples.len(), 12_000);
+    assert!(audio.samples.iter().all(|s| s.is_finite()));
+}
+
+/// The error and its source, as one line.
+fn detail(error: &SpeechError) -> String {
+    match std::error::Error::source(error) {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
+    }
+}
+
+fn failure(status: u16, body: &str) -> SpeechError {
+    let server = Server::start();
+    server.mount(
+        interactions().respond_with(ResponseTemplate::new(status).set_body_string(body.to_owned())),
+    );
+    engine(&server.url())
+        .synthesize("Hello.", TtsOptions::default(), secs(30))
+        .unwrap_err()
+        .error
+}
+
+#[test]
+fn errors_carry_status_and_retryability() {
+    let limited = failure(
+        429,
+        r#"{"error":{"code":429,"message":"AIza-test quota","status":"RESOURCE_EXHAUSTED"}}"#,
+    );
+    assert!(limited.retryable(), "{limited}");
+    let text = detail(&limited);
+    assert!(
+        text.contains("gemini-speech") && text.contains("429"),
+        "{text}"
+    );
+    assert!(!text.contains("AIza-test"), "{text}");
+    let bad = failure(400, r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#);
+    assert!(!bad.retryable(), "{bad}");
+    let server_error = failure(503, "overloaded");
+    assert!(server_error.retryable());
+}
+
+#[test]
+fn a_response_without_audio_fails_the_session() {
+    let failure = failure(200, r#"{"status":"completed","steps":[]}"#);
+    let text = detail(&failure);
+    assert!(text.contains("no audio"), "{text}");
+    assert!(!failure.retryable());
+}
+
+#[test]
+fn half_a_sample_fails_the_session() {
+    let odd = base64::engine::general_purpose::STANDARD.encode(vec![0_u8; 101]);
+    let body = format!(r#"{{"steps":[{{"content":[{{"type":"audio","data":"{odd}"}}]}}]}}"#);
+    let server = Server::start();
+    server.mount(interactions().respond_with(ResponseTemplate::new(200).set_body_string(body)));
+    let failure = engine(&server.url())
+        .synthesize("Hello.", TtsOptions::default(), secs(30))
+        .unwrap_err();
+    let text = detail(&failure.error);
+    assert!(text.contains("middle of a sample"), "{text}");
+    assert_eq!(
+        failure.duration,
+        speechkit::SampleRate::HZ_24000.duration_of(50)
+    );
+}
+
+#[test]
+fn unknown_voices_and_speeds_are_rejected_before_a_request() {
+    let engine = engine("http://127.0.0.1:9/v1beta");
+    assert!(matches!(
+        engine.start(
+            TtsOptions::default().with_voice("robot"),
+            Duration::from_secs(10)
+        ),
+        Err(SpeechError::InvalidInput(_))
+    ));
+    // The service has no speed control.
+    assert!(matches!(
+        engine.start(
+            TtsOptions::default().with_speed(1.5),
+            Duration::from_secs(10)
+        ),
+        Err(SpeechError::Unsupported(_))
+    ));
+    assert!(!engine.capabilities().streams_audio);
+    assert!(engine.capabilities().speed.is_none());
+}
+
+#[test]
+fn bad_settings_are_rejected() {
+    let runtime = CloudRuntime::owned(1).unwrap();
+    let key = || Arc::new(Secret::new("AIza-test"));
+    let config = |url: &str| GeminiSpeechConfig::new("tts-1", key()).with_endpoint(url);
+    assert!(GeminiSpeech::new(config("not a url"), runtime.clone()).is_err());
+    assert!(
+        GeminiSpeech::new(
+            config("http://h/v1beta").with_voices(Vec::new()),
+            runtime.clone()
+        )
+        .is_err()
+    );
+    assert!(
+        GeminiSpeech::new(
+            GeminiSpeechConfig::new(" ", key()).with_endpoint("http://h/v1beta"),
+            runtime.clone()
+        )
+        .is_err()
+    );
+    assert!(
+        GeminiSpeech::new(
+            GeminiSpeechConfig::new("tts-1", Arc::new(Secret::new(" ")))
+                .with_endpoint("http://h/v1beta"),
+            runtime
+        )
+        .is_err()
+    );
+}
+
+#[test]
+#[ignore = "needs GEMINI_API_KEY and network"]
+fn live_gemini_speech() {
+    let Some(key) = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+    else {
+        return;
+    };
+    let config = GeminiSpeechConfig::new("gemini-3.8-flash-tts", Arc::new(Secret::new(key)));
+    let backend = GeminiSpeech::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
+    let audio = TtsEngine::new(backend)
+        .synthesize("Hello from speechkit.", TtsOptions::default(), secs(60))
+        .unwrap();
+    assert!(
+        audio.samples.len() > 12_000,
+        "{} samples",
+        audio.samples.len()
+    );
+}

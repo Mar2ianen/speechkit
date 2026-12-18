@@ -93,7 +93,12 @@ impl AsrEvents {
 
     /// Sends every event in order, stopping at the first [`Flow::Stop`].
     #[cfg_attr(
-        not(any(feature = "sherpa", feature = "openai", feature = "dashscope")),
+        not(any(
+            feature = "sherpa",
+            feature = "openai",
+            feature = "dashscope",
+            feature = "gemini"
+        )),
         expect(dead_code, reason = "only the backends that batch events use it")
     )]
     pub(crate) fn send_all(&self, events: impl IntoIterator<Item = AsrEvent>) -> Flow {

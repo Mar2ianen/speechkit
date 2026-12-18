@@ -9,7 +9,7 @@ speechkit is not affiliated with Yandex SpeechKit.
 | (always) | recognition and synthesis engines, sessions, WAV files (any depth, downmixed), the VAD adapter |
 | `sherpa` | `speechkit::sherpa`: local sherpa-onnx recognition, synthesis, silero VAD, and punctuation |
 | `sherpa-shared` | link sherpa-onnx dynamically instead of statically |
-| `openai`, `dashscope` | `speechkit::cloud`: OpenAI and DashScope backends |
+| `openai`, `dashscope`, `gemini` | `speechkit::cloud`: OpenAI, DashScope, and Gemini backends |
 | `devices` | `speechkit::io`: microphones and speakers |
 | `server` | `speechkit::server`: an OpenAI-compatible HTTP server (turns on `decode`) |
 | `decode` | FLAC, MP3, AAC, Ogg, and Matroska files in `speechkit::audio` |

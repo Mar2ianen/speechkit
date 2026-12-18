@@ -206,16 +206,39 @@ impl Ws {
         headers: &[(&'static str, &'static str)],
         timeout: Duration,
     ) -> Result<Self, SpeechError> {
+        Self::connect_with_auth(
+            runtime,
+            backend,
+            endpoint,
+            Some(("Authorization", format!("Bearer {}", key.expose()))),
+            headers,
+            timeout,
+        )
+    }
+
+    /// Connects to `endpoint`, sending `auth` as a header plus `headers`.
+    /// With `auth` none, credentials travel in the endpoint itself, as the
+    /// Gemini Live API expects them in its `key` query parameter.
+    pub(crate) fn connect_with_auth(
+        runtime: CloudRuntime,
+        backend: &'static str,
+        endpoint: &str,
+        auth: Option<(&'static str, String)>,
+        headers: &[(&'static str, &'static str)],
+        timeout: Duration,
+    ) -> Result<Self, SpeechError> {
         let mut request = endpoint
             .into_client_request()
             .map_err(|_| SpeechError::InvalidInput("invalid WebSocket endpoint".into()))?;
-        let mut value: tokio_tungstenite::tungstenite::http::HeaderValue =
-            format!("Bearer {}", key.expose()).parse().map_err(|_| {
-                SpeechError::InvalidInput("the API key is not a valid header value".into())
-            })?;
-        // Kept out of the request's `Debug` output.
-        value.set_sensitive(true);
-        request.headers_mut().insert("Authorization", value);
+        if let Some((name, value)) = auth {
+            let mut value: tokio_tungstenite::tungstenite::http::HeaderValue =
+                value.parse().map_err(|_| {
+                    SpeechError::InvalidInput("the API key is not a valid header value".into())
+                })?;
+            // Kept out of the request's `Debug` output.
+            value.set_sensitive(true);
+            request.headers_mut().insert(name, value);
+        }
         for (name, value) in headers {
             let value = value
                 .parse()

@@ -100,6 +100,7 @@ fn sends_the_request_and_decodes_the_audio() {
             .and(header("x-goog-api-key", "AIza-test"))
             .and(body_partial_json(serde_json::json!({
                 "model": "gemini-3.8-flash-tts",
+                "store": false,
                 "response_format": {"type": "audio", "mime_type": "audio/l16", "sample_rate": 24000},
                 "generation_config": {"speech_config": [{"voice": "Kore"}]},
             })))
@@ -157,6 +158,12 @@ fn a_response_without_audio_fails_the_session() {
     let text = detail(&failure);
     assert!(text.contains("no audio"), "{text}");
     assert!(!failure.retryable());
+}
+
+#[test]
+fn an_unfinished_status_fails_the_session() {
+    let failure = failure(200, r#"{"status":"incomplete","steps":[]}"#);
+    assert!(!failure.retryable(), "{failure}");
 }
 
 #[test]

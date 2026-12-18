@@ -1,5 +1,11 @@
 //! Gemini live transcription against a local replay server, plus
 //! named ignored tests for questions only a real key can answer.
+//!
+//! The replay server speaks the format the real service was observed
+//! to use: JSON messages in binary WebSocket frames, interim
+//! hypotheses per audio chunk, a final transcript with a
+//! generation-complete per segment, and `voiceActivity` start and end
+//! events with audio offsets.
 #![cfg(feature = "gemini")]
 #![expect(clippy::unwrap_used, reason = "test helpers fail the calling test")]
 
@@ -34,23 +40,43 @@ enum Mode {
     Fail,
     /// Drops the connection after the first audio message.
     Drop,
-    /// Warns with `goAway` after the first audio message.
-    GoAway,
+    /// Warns with `goAway` after the first audio message, before any
+    /// interim hypothesis.
+    GoAwayBeforeInterim,
+    /// Warns with `goAway` after an interim hypothesis.
+    GoAwayTail,
+    /// Sends two finals after the end of the audio.
+    TwoFinals,
+    /// Never reports speech: the audio is silence.
+    NoSpeech,
+    /// Delays its final answer to the end of the audio.
+    LateFinal,
 }
 
-/// Emulates the Live protocol: confirms the setup, sends an interim
-/// hypothesis per audio chunk, and finalizes the speech in flight with
-/// a final transcript and a turn completion when the stream ends.
-async fn session(stream: tokio::net::TcpStream, mode: Mode, closed: Arc<AtomicUsize>) {
-    serve_session(stream, mode).await;
+/// Emulates the Live protocol as observed from the real service.
+async fn session(
+    stream: tokio::net::TcpStream,
+    mode: Mode,
+    closed: Arc<AtomicUsize>,
+    warned: Arc<std::sync::atomic::AtomicBool>,
+) {
+    serve_session(stream, mode, warned).await;
     closed.fetch_add(1, Ordering::SeqCst);
+}
+
+fn activity(kind: &str, offset_secs: f64) -> Value {
+    json!({"voiceActivity": {"type": kind, "audioOffset": format!("{offset_secs:.3}s")}})
 }
 
 #[expect(
     clippy::result_large_err,
     reason = "tungstenite's handshake callback fixes the error type to an HTTP response"
 )]
-async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
+async fn serve_session(
+    stream: tokio::net::TcpStream,
+    mode: Mode,
+    warned_globally: Arc<std::sync::atomic::AtomicBool>,
+) {
     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
         stream,
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
@@ -67,7 +93,9 @@ async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
         return;
     };
     let mut pending = false;
+    let mut started = false;
     let mut warned = false;
+    let mut frames = 0_usize;
     while let Some(Ok(message)) = ws.next().await {
         let Message::Text(text) = message else {
             continue;
@@ -82,25 +110,45 @@ async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
             );
             replies.push(json!({"setupComplete": {}}));
         } else if let Some(audio) = request["realtimeInput"]["audio"].as_object() {
+            match mode {
+                Mode::Fail => {
+                    replies.push(json!({
+                        "error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}
+                    }));
+                    send(&mut ws, replies).await;
+                    continue;
+                }
+                Mode::Drop => return,
+                _ => {}
+            }
             assert_eq!(audio["mimeType"], "audio/pcm;rate=16000");
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(audio["data"].as_str().unwrap())
                 .unwrap();
             assert!(!decoded.is_empty() && decoded.len() % 2 == 0);
+            frames += decoded.len() / 2;
+            if !started && !matches!(mode, Mode::NoSpeech) {
+                started = true;
+                replies.push(activity("ACTIVITY_START", 0.0));
+            }
             match mode {
-                Mode::Fail => replies.push(json!({
-                    "error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}
-                })),
-                Mode::Drop => return,
-                Mode::GoAway if !warned => {
+                Mode::GoAwayBeforeInterim
+                    if !warned && !warned_globally.swap(true, Ordering::SeqCst) =>
+                {
                     warned = true;
+                    pending = true;
+                    replies.push(json!({"goAway": {"timeLeft": "5s"}}));
+                }
+                Mode::GoAwayTail if !warned && !warned_globally.swap(true, Ordering::SeqCst) => {
+                    warned = true;
+                    pending = true;
                     replies.push(json!({"goAway": {"timeLeft": "5s"}}));
                     replies.push(json!({
-                        "serverContent": {"interimInputTranscription": {"text": "hello"}}
+                        "serverContent": {"interimInputTranscription": {"text": "hel"}}
                     }));
-                    pending = true;
                 }
-                Mode::Normal | Mode::GoAway => {
+                Mode::NoSpeech => {}
+                _ => {
                     replies.push(json!({
                         "serverContent": {"interimInputTranscription": {"text": "hello"}}
                     }));
@@ -108,28 +156,64 @@ async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
                 }
             }
         } else if request["realtimeInput"]["audioStreamEnd"].as_bool() == Some(true) {
-            if pending {
-                replies.push(json!({
-                    "serverContent": {
-                        "inputTranscription": {"text": "hello world"},
-                        "turnComplete": true,
-                    }
-                }));
-                pending = false;
-            } else {
-                replies.push(json!({"serverContent": {"turnComplete": true}}));
+            if matches!(mode, Mode::LateFinal) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            let secs = frames as f64 / 16_000.0;
+            replies.extend(stream_end_replies(mode, pending, started, warned, secs));
+            pending = false;
         }
-        for reply in replies {
-            if ws
-                .send(Message::Text(reply.to_string().into()))
-                .await
-                .is_err()
-            {
-                return;
-            }
+        if !send(&mut ws, replies).await {
+            return;
         }
     }
+}
+
+fn final_reply(text: &str) -> Value {
+    json!({"serverContent": {"inputTranscription": {"text": text}}})
+}
+
+/// The replies to the end of the audio: one final and generation-complete
+/// per text, then the end of speech. Silence gets no reply at all, as
+/// the real service behaves.
+fn stream_end_replies(
+    mode: Mode,
+    pending: bool,
+    started: bool,
+    warned: bool,
+    secs: f64,
+) -> Vec<Value> {
+    let texts: &[&str] = match mode {
+        Mode::TwoFinals => &["one.", "two."],
+        Mode::GoAwayTail if warned && pending => &["hello full"],
+        Mode::GoAwayBeforeInterim if warned && pending => &["recovered"],
+        Mode::NoSpeech => &[],
+        _ if pending => &["hello world"],
+        _ => &[],
+    };
+    let mut replies = Vec::new();
+    for text in texts {
+        replies.push(final_reply(text));
+        replies.push(json!({"serverContent": {"generationComplete": true}}));
+    }
+    if started {
+        replies.push(activity("ACTIVITY_END", secs));
+    }
+    replies
+}
+
+/// Sends replies as binary frames, like the real service.
+async fn send(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    replies: Vec<Value>,
+) -> bool {
+    for reply in replies {
+        let bytes = reply.to_string().into_bytes();
+        if ws.send(Message::Binary(bytes.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 struct Server {
@@ -155,9 +239,10 @@ fn server(mode: Mode) -> Server {
     let closed = Arc::new(AtomicUsize::new(0));
     runtime.spawn({
         let closed = closed.clone();
+        let warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(session(stream, mode, closed.clone()));
+                tokio::spawn(session(stream, mode, closed.clone(), warned.clone()));
             }
         }
     });
@@ -183,14 +268,13 @@ fn engine(url: &str, runtime: &CloudRuntime) -> AsrEngine {
 }
 
 /// Streams `audio` through a session at 16 kHz in 100 ms blocks, half
-/// as fast as real time, and collects its events.
+/// as fast as real time, and collects its events. The pause lets the
+/// reader task deliver replies (and a `goAway`) before the next chunk.
 fn events_of(backend: &dyn AsrBackend, audio: &[f32]) -> Vec<AsrEvent> {
     let sent = Collected::default();
     let mut stream = backend.open(&options(), sent.events()).unwrap();
     for chunk in audio.chunks(1_600) {
         stream.accept(chunk).unwrap();
-        // Let the reader task deliver the server's replies, so a
-        // reconnect the server asks for lands before the next chunk.
         std::thread::sleep(Duration::from_millis(50));
     }
     stream.finish().unwrap();
@@ -214,9 +298,12 @@ fn interim_partials_then_a_final_segment() {
     let backend =
         GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
     let caps = backend.capabilities();
-    assert!(caps.reports_partials && caps.accepts_hints && caps.accepts_language);
-    // The service reports no speech activity and no timestamps.
-    assert!(!caps.reports_activity);
+    assert!(
+        caps.reports_partials
+            && caps.reports_activity
+            && caps.accepts_hints
+            && caps.accepts_language
+    );
     let events = events_of(&backend, &tone(16_000));
     check_activity(&events);
     let partials: Vec<_> = events
@@ -231,6 +318,17 @@ fn interim_partials_then_a_final_segment() {
         "{partials:?}"
     );
     assert_eq!(segments(&events), [(0, "hello world".to_owned())]);
+    // Activity comes from the service with audio offsets.
+    let started = events.iter().find_map(|event| match event {
+        AsrEvent::SpeechStarted { at } => Some(*at),
+        _ => None,
+    });
+    let ended = events.iter().find_map(|event| match event {
+        AsrEvent::SpeechEnded { at, utterance } if utterance.0 == 0 => Some(*at),
+        _ => None,
+    });
+    assert_eq!(started, Some(Duration::ZERO));
+    assert_eq!(ended, Some(Duration::from_secs(1)));
     let segment = events
         .iter()
         .find_map(|event| match event {
@@ -243,7 +341,7 @@ fn interim_partials_then_a_final_segment() {
 }
 
 #[test]
-fn activity_options_are_unsupported() {
+fn activity_options_are_accepted() {
     let server = server(Mode::Normal);
     let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
     for opts in [
@@ -251,15 +349,18 @@ fn activity_options_are_unsupported() {
         AsrOptions::default().with_end_after_silence(Duration::from_secs(1)),
         AsrOptions::default().with_no_speech_timeout(Duration::from_secs(1)),
     ] {
-        assert!(matches!(
-            engine.start(
+        let session = engine
+            .start(
                 speechkit::SampleRate::HZ_16000,
                 opts,
-                Duration::from_secs(10)
-            ),
-            Err(SpeechError::Unsupported(_))
-        ));
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        drop(session);
     }
+    assert!(eventually(Duration::from_secs(5), || engine
+        .active_sessions()
+        == 0));
 }
 
 #[test]
@@ -286,26 +387,90 @@ fn events_arrive_while_the_session_is_idle() {
 }
 
 #[test]
-fn a_go_away_reconnects_and_splits_the_speech_in_flight() {
-    let server = server(Mode::GoAway);
+fn a_go_away_before_any_interim_finalizes_on_the_old_connection() {
+    let server = server(Mode::GoAwayBeforeInterim);
     let backend =
         GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
-    // Two chunks: the warning lands after the first, so the reconnect
-    // splits the utterance; the second chunk is finalized at the end.
+    // The first chunk is answered only with the warning; the
+    // reconnect winds the old connection down, the service finalizes
+    // its speech there, and the stream goes on.
     let events = events_of(&backend, &tone(3_200));
     check_activity(&events);
     assert_eq!(
         segments(&events),
-        [(0, "hello".to_owned()), (1, "hello world".to_owned())],
+        [(0, "recovered".to_owned()), (1, "hello world".to_owned())],
         "{events:#?}"
     );
+}
+
+#[test]
+fn a_go_away_tail_uses_the_final_not_the_interim() {
+    let server = server(Mode::GoAwayTail);
+    let backend =
+        GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+    // Interim text the service never finalized must not become a
+    // segment: the final the wind-down elicits replaces it whole.
+    let events = events_of(&backend, &tone(3_200));
+    check_activity(&events);
+    assert_eq!(
+        segments(&events),
+        [(0, "hello full".to_owned()), (1, "hello world".to_owned())],
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn two_finals_after_the_end_of_the_audio_both_arrive() {
+    let server = server(Mode::TwoFinals);
+    let backend =
+        GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+    let events = events_of(&backend, &tone(1_600));
+    check_activity(&events);
+    assert_eq!(
+        segments(&events),
+        [(0, "one.".to_owned()), (1, "two.".to_owned())],
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn a_late_final_still_lands_before_the_session_ends() {
+    let server = server(Mode::LateFinal);
+    let backend =
+        GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+    let events = events_of(&backend, &tone(1_600));
+    assert_eq!(segments(&events), [(0, "hello world".to_owned())]);
+}
+
+#[test]
+fn a_silence_only_session_finishes_empty() {
+    let server = server(Mode::NoSpeech);
+    let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(10))
+        .unwrap();
+    session.push(vec![0.0; 32_000], secs(10)).unwrap();
+    // The service answers silence with nothing; finish still ends.
+    let transcript = session.finish(secs(15)).unwrap();
+    assert!(transcript.segments.is_empty(), "{transcript:?}");
+    assert_eq!(transcript.duration, Duration::from_secs(2));
+}
+
+#[test]
+fn an_empty_session_finishes_at_once() {
+    let server = server(Mode::Normal);
+    let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(10))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let transcript = session.finish(secs(10)).unwrap();
+    assert!(transcript.segments.is_empty());
+    assert_eq!(transcript.duration, Duration::ZERO);
     assert!(
-        eventually(Duration::from_secs(5), || server
-            .closed
-            .load(Ordering::SeqCst)
-            >= 1),
-        "{} connections closed",
-        server.closed.load(Ordering::SeqCst)
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
     );
 }
 
@@ -401,6 +566,9 @@ fn contract_offline() {
 
 /// Only a real key can answer whether the live service confirms a
 /// setup, finalizes on `audioStreamEnd`, and sends interim hypotheses.
+/// Observed from the real service: JSON in binary frames, a final and
+/// generation-complete per segment, `voiceActivity` with audio
+/// offsets, and no answer at all to silence.
 #[test]
 #[ignore = "needs GEMINI_API_KEY and network"]
 fn live_gemini_live_transcribe() {
@@ -417,7 +585,12 @@ fn live_gemini_live_transcribe() {
     let session = engine
         .start(speechkit::SampleRate::HZ_16000, options(), secs(30))
         .unwrap();
-    session.push(tone(32_000), secs(30)).unwrap();
+    // The service paces its processing by arrival, so a real session
+    // is fed at realtime pace.
+    for chunk in tone(32_000).chunks(1_600) {
+        session.push(chunk.to_vec(), secs(30)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let result = session.finish(secs(60));
     assert!(result.is_ok(), "{result:?}");
 }

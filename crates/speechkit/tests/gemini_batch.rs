@@ -17,7 +17,7 @@ use speechkit_testkit::{
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
+    matchers::{body_partial_json, header, method, path},
 };
 
 /// A mock server on its own runtime, since the backend blocks on its own.
@@ -76,6 +76,10 @@ fn steps_response_transcribes_a_session() {
     server.mount(
         interactions()
             .and(header("x-goog-api-key", "AIza-test-key"))
+            .and(body_partial_json(serde_json::json!({
+                "model": "gemini-transcribe-1",
+                "store": false,
+            })))
             .respond_with(ResponseTemplate::new(200).set_body_string(STEPS_BODY)),
     );
     let config =
@@ -192,6 +196,34 @@ fn too_many_hints_are_rejected_before_sending() {
         ),
         Err(SpeechError::InvalidInput(_))
     ));
+    assert_eq!(server.requests(), 0);
+}
+
+#[test]
+fn an_unfinished_status_is_not_a_success() {
+    let server = Server::start();
+    server.mount(
+        interactions().respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"status":"incomplete","steps":[{"content":[{"type":"text","text":"hi"}]}]}"#,
+        )),
+    );
+    let config = GeminiTranscribeConfig::new("m", key()).with_endpoint(server.url());
+    let error = backend(config)
+        .recognize(&tone(1_600), &opts())
+        .unwrap_err();
+    assert!(!error.retryable(), "{error}");
+}
+
+#[test]
+fn an_encoded_body_over_the_limit_is_rejected_before_sending() {
+    let server = Server::start();
+    server.mount(interactions().respond_with(ResponseTemplate::new(200).set_body_string("{}")));
+    let config = GeminiTranscribeConfig::new("m", key()).with_endpoint(server.url());
+    // Exactly at the 24 MiB WAV cap, so only the encoded-body check
+    // (base64 expands by a third, plus JSON overhead) can reject it.
+    let almost = vec![0.0; 12 * 1024 * 1024 - 22];
+    let error = backend(config).recognize(&almost, &opts()).unwrap_err();
+    assert!(matches!(error, SpeechError::InvalidInput(_)), "{error}");
     assert_eq!(server.requests(), 0);
 }
 

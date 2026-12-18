@@ -38,6 +38,10 @@ pub struct GeminiLiveTranscribeConfig {
     /// The default language, overridden by a session's language. A
     /// BCP-47 code such as `ru-RU`; none means automatic detection.
     pub language: Option<String>,
+    /// How far behind the audio sent the service may report speech
+    /// activity. While it reports nothing, activity is taken as known
+    /// up to the audio sent minus this. Default: 1 s.
+    pub activity_lag: Duration,
     /// The limit for connecting and for each wait on the service.
     /// Default: 30 s.
     pub timeout: Duration,
@@ -57,6 +61,7 @@ impl GeminiLiveTranscribeConfig {
             model: model.into(),
             api_key: api_key.into(),
             language: None,
+            activity_lag: Duration::from_secs(1),
             timeout: Duration::from_secs(30),
             connection_limit: CONNECTION_LIMIT,
         }
@@ -73,6 +78,13 @@ impl GeminiLiveTranscribeConfig {
     #[must_use]
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
+        self
+    }
+
+    /// Sets how far behind the audio the service may report speech.
+    #[must_use]
+    pub fn with_activity_lag(mut self, lag: Duration) -> Self {
+        self.activity_lag = lag;
         self
     }
 
@@ -100,6 +112,7 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key)
             .field("language", &self.language)
+            .field("activity_lag", &self.activity_lag)
             .field("timeout", &self.timeout)
             .field("connection_limit", &self.connection_limit)
             .finish()
@@ -111,17 +124,21 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// Each session opens its own WebSocket; audio streams as 16 kHz PCM16
 /// in the chunks the session feeds, interim hypotheses arrive as
 /// partial results while the speaker talks, and each finalized
-/// transcript becomes a segment. The service reports no speech
-/// activity and no timestamps, so this backend reports neither:
-/// `turn_end`, `end_after_silence`, and `no_speech_timeout` are
-/// unsupported, and a segment's times run from the previous segment's
-/// end to the audio sent when its final arrived.
+/// transcript becomes a segment. The service reports speech activity
+/// with audio offsets, and this backend reports it (assuming a stated
+/// maximum lag, [`with_activity_lag`](GeminiLiveTranscribeConfig::with_activity_lag));
+/// it sends no word timestamps, so a segment ends at the audio sent
+/// when its final arrived. The service paces its processing by the
+/// audio's arrival: feed it at realtime pace, as a microphone does,
+/// or finals can lag, garble, or never arrive.
 ///
 /// The service keeps a connection for ten minutes. A stream reconnects
 /// when the service warns it will close the connection, or at nine
-/// tenths of that limit; the speech in flight becomes a segment with
-/// its latest interim text, and times and utterance IDs go on across
-/// connections.
+/// tenths of that limit, checked when audio is pushed: the old
+/// connection is wound down first, so its last segment is finalized by
+/// the service before it closes, and times and utterance IDs go on
+/// across connections. An idle stream past the limit is failed by the
+/// service closing it, retryably, keeping what was confirmed.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
     config: Arc<GeminiLiveTranscribeConfig>,
@@ -148,6 +165,7 @@ impl GeminiLiveTranscribe {
         )?;
         let mut caps = AsrCapabilities::new(SampleRate::HZ_16000);
         caps.reports_partials = true;
+        caps.reports_activity = true;
         caps.accepts_language = true;
         caps.accepts_hints = true;
         caps.punctuated = true;
@@ -180,7 +198,7 @@ impl AsrBackend for GeminiLiveTranscribe {
             .clone()
             .or_else(|| self.config.language.clone());
         let session = Session {
-            state: LiveState::new(),
+            state: LiveState::new(self.config.activity_lag),
             events: sink,
         };
         let conn = connect(
@@ -210,23 +228,17 @@ impl std::fmt::Debug for GeminiLiveTranscribe {
     }
 }
 
-/// `endpoint` with the key as its `key` query parameter, percent-encoded.
-/// The result exists only for the handshake; it is never stored.
+/// `endpoint` with the key as its `key` query parameter, encoded by
+/// the URL parser. The result exists only for the handshake; it is
+/// never stored.
 fn endpoint_with_key(endpoint: &str, key: &str) -> String {
-    let separator = if endpoint.contains('?') { '&' } else { '?' };
-    let mut encoded = String::with_capacity(key.len());
-    for byte in key.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => {
-                use std::fmt::Write as _;
-                let _ = write!(encoded, "%{other:02X}");
-            }
+    match reqwest::Url::parse(endpoint) {
+        Ok(mut url) => {
+            url.query_pairs_mut().append_pair("key", key);
+            url.to_string()
         }
+        Err(_) => endpoint.to_owned(),
     }
-    format!("{endpoint}{separator}key={encoded}")
 }
 
 /// Opens a connection that hands its messages to `session`, and sends
@@ -257,8 +269,17 @@ struct Session {
 
 impl Handler for Session {
     fn on_message(&mut self, message: Incoming) -> Result<(), SpeechError> {
-        let Incoming::Json(value) = message else {
-            return Ok(());
+        // The service sends its JSON messages in binary frames.
+        let value = match message {
+            Incoming::Json(value) => value,
+            Incoming::Binary(bytes) => {
+                if let Ok(value) = serde_json::from_slice(&bytes) {
+                    value
+                } else {
+                    tracing::debug!(bytes = bytes.len(), "ignoring a non-JSON binary message");
+                    return Ok(());
+                }
+            }
         };
         let mut events = Vec::new();
         for event in protocol::parse(&value) {
@@ -299,19 +320,68 @@ impl LiveStream {
             || self.conn.with(|session| session.state.go_away())
     }
 
-    /// Ends the speech in flight on this connection and opens the next,
-    /// which goes on where this one ends.
+    /// Waits until the service settles this connection or `timeout`
+    /// passes, polling because settled also becomes true with the
+    /// quiet intervals in [`LiveState::settled`].
+    fn wait_settled(&self, timeout: Duration) -> Result<(), SpeechError> {
+        let deadline = crate::speech::deadline::instant_after(Instant::now(), timeout);
+        loop {
+            self.conn.check()?;
+            if self
+                .conn
+                .with(|session| session.state.settled(Instant::now()))
+            {
+                return Ok(());
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(SpeechError::backend(
+                    BACKEND,
+                    true,
+                    "the server did not finalize the speech in time",
+                ));
+            };
+            let _ = self
+                .conn
+                .wait(left.min(Duration::from_millis(100)), |session| {
+                    session.state.settled(Instant::now())
+                });
+        }
+    }
+
+    /// Asks the service to finalize the speech in flight, waits for
+    /// it, and closes the connection. At the end of the stream
+    /// (`last`) the session is done; otherwise the next connection
+    /// carries the stream on. Nothing is finalized client-side from
+    /// interim text: audio the service has not transcribed yet is
+    /// never silently dropped.
+    fn wind_down(&mut self, last: bool) -> Result<(), SpeechError> {
+        self.conn.check()?;
+        let timeout = self.config.timeout;
+        // Enter the finishing phase before the signal goes out: the
+        // service may answer at once, and a final that arrives before
+        // the phase changes would not settle the wait below.
+        self.conn.with(|session| session.state.begin_finish());
+        let frames = self.conn.with(|session| session.state.frames());
+        if frames > 0 {
+            self.conn
+                .send_json(&protocol::audio_stream_end(), timeout)?;
+            self.wait_settled(timeout)?;
+        }
+        if last {
+            self.conn.with(|session| session.state.close());
+        }
+        self.conn.close(timeout);
+        Ok(())
+    }
+
+    /// Winds this connection down and opens the next, which goes on
+    /// where this one ends.
     fn reconnect(&mut self) -> Result<(), SpeechError> {
         tracing::debug!("reconnecting before the Live session limit");
-        self.conn.check()?;
-        // The split segment goes out while no message is being handled,
-        // so a late final for the old connection cannot overtake it.
-        let (state, events) = self.conn.with(|session| {
-            let split = session.state.split();
-            session.events.send_all(split);
-            (session.state.continued(), session.events.clone())
-        });
-        self.conn.close(self.config.timeout);
+        self.wind_down(false)?;
+        let (state, events) = self
+            .conn
+            .with(|session| (session.state.continued(), session.events.clone()));
         let session = Session { state, events };
         self.conn = connect(
             &self.runtime,
@@ -336,22 +406,34 @@ impl AsrStream for LiveStream {
         }
         self.conn
             .send_json(&protocol::audio_message(samples), self.config.timeout)?;
-        self.conn.with(|session| session.state.sent(samples.len()));
+        self.conn.with(|session| {
+            let events = session.state.sent(samples.len());
+            session.events.send_all(events);
+        });
         Ok(())
     }
 
     fn finish(&mut self) -> Result<(), SpeechError> {
-        self.conn.check()?;
-        let timeout = self.config.timeout;
-        // Enter the finishing phase before the signal goes out: the
-        // service may answer at once, and a final that arrives before
-        // the phase changes would not settle the wait below.
-        self.conn.with(|session| session.state.begin_finish());
-        self.conn
-            .send_json(&protocol::audio_stream_end(), timeout)?;
-        self.conn.wait(timeout, |session| session.state.settled())?;
-        self.conn.with(|session| session.state.close());
-        self.conn.close(timeout);
-        Ok(())
+        self.wind_down(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_query_encoded_by_the_url_parser() {
+        assert_eq!(
+            endpoint_with_key("wss://example.com/ws", "AIza-simple_key-1"),
+            "wss://example.com/ws?key=AIza-simple_key-1"
+        );
+        assert_eq!(
+            endpoint_with_key("wss://example.com/ws?alt=json", "a+b&c=d e"),
+            "wss://example.com/ws?alt=json&key=a%2Bb%26c%3Dd+e"
+        );
+        // An endpoint that does not parse is passed through; the
+        // handshake reports it as invalid input, never with the key.
+        assert_eq!(endpoint_with_key("not a url", "secret"), "not a url");
     }
 }

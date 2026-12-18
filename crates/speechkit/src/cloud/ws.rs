@@ -127,8 +127,11 @@ pub(crate) enum Incoming {
     /// A binary message.
     Binary(
         #[cfg_attr(
-            not(feature = "dashscope"),
-            expect(dead_code, reason = "only DashScope synthesis reads binary audio")
+            not(any(feature = "dashscope", feature = "gemini")),
+            expect(
+                dead_code,
+                reason = "only DashScope synthesis reads binary audio, and Gemini Live reads binary JSON"
+            )
         )]
         Vec<u8>,
     ),

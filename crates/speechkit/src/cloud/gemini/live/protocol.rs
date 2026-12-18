@@ -1,5 +1,7 @@
 //! Live API events: pure encoding and decoding.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::{Value, json};
 
@@ -55,7 +57,7 @@ pub(crate) fn audio_stream_end() -> Value {
 
 /// One thing a server message says. A message can carry several: an
 /// interim hypothesis, then a final transcript, then the end of its
-/// turn.
+/// generation.
 #[derive(Debug)]
 pub(crate) enum Event {
     /// The setup took effect; the connection is ready for audio.
@@ -66,12 +68,27 @@ pub(crate) enum Event {
     /// The finalized transcript of one speech segment. Empty when the
     /// service sends none.
     Final(String),
+    /// The segment's generation completed: its final transcript was
+    /// sent just before. This is per-segment, not a session end.
+    GenerationComplete,
     /// The turn ended: the segment's speech is over.
     TurnComplete,
+    /// Server VAD found speech starting at this offset in the audio
+    /// sent on this connection.
+    ActivityStarted(Duration),
+    /// Server VAD found speech ending at this offset.
+    ActivityEnded(Duration),
     /// The service will close this connection soon.
     GoAway,
     /// A server error.
     Error(SpeechError),
+}
+
+/// A duration string such as `"4.640s"`.
+fn offset(value: &Value) -> Option<Duration> {
+    let text = value.as_str()?.strip_suffix('s')?;
+    let seconds: f64 = text.parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
 }
 
 /// Decodes one server message into the events it carries, in order.
@@ -100,6 +117,13 @@ pub(crate) fn parse(value: &Value) -> Vec<Event> {
         )));
         return events;
     }
+    if let Some(activity) = value.get("voiceActivity") {
+        match (activity["type"].as_str(), offset(&activity["audioOffset"])) {
+            (Some("ACTIVITY_START"), Some(at)) => events.push(Event::ActivityStarted(at)),
+            (Some("ACTIVITY_END"), Some(at)) => events.push(Event::ActivityEnded(at)),
+            _ => {}
+        }
+    }
     let Some(content) = value.get("serverContent") else {
         return events;
     };
@@ -110,9 +134,10 @@ pub(crate) fn parse(value: &Value) -> Vec<Event> {
         let text = finalized["text"].as_str().unwrap_or_default().to_owned();
         events.push(Event::Final(text));
     }
-    if content["turnComplete"].as_bool() == Some(true)
-        || content["generationComplete"].as_bool() == Some(true)
-    {
+    if content["generationComplete"].as_bool() == Some(true) {
+        events.push(Event::GenerationComplete);
+    }
+    if content["turnComplete"].as_bool() == Some(true) {
         events.push(Event::TurnComplete);
     }
     events
@@ -167,9 +192,26 @@ mod tests {
             [Event::GoAway]
         ));
         let both = parse_str(
-            r#"{"serverContent":{"inputTranscription":{"text":"hi."},"turnComplete":true}}"#,
+            r#"{"serverContent":{"inputTranscription":{"text":"hi."},"generationComplete":true}}"#,
         );
-        assert!(matches!(&both[..], [Event::Final(text), Event::TurnComplete] if text == "hi."));
+        assert!(
+            matches!(&both[..], [Event::Final(text), Event::GenerationComplete] if text == "hi.")
+        );
+        let activity =
+            parse_str(r#"{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.320s"}}"#);
+        assert!(
+            matches!(&activity[..], [Event::ActivityStarted(at)] if *at == Duration::from_millis(320))
+        );
+        let ended =
+            parse_str(r#"{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"4.640s"}}"#);
+        assert!(
+            matches!(&ended[..], [Event::ActivityEnded(at)] if *at == Duration::from_millis(4_640))
+        );
+        // A malformed offset is ignored, not fatal.
+        assert!(
+            parse_str(r#"{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"soon"}}"#)
+                .is_empty()
+        );
         let interim = parse_str(r#"{"serverContent":{"interimInputTranscription":{"text":"he"}}}"#);
         assert!(matches!(&interim[..], [Event::Interim(text)] if text == "he"));
         // A finalized segment whose text was cleared arrives with none.

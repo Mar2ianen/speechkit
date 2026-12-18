@@ -78,6 +78,10 @@ pub enum BackendKind {
     OpenaiRealtime,
     /// DashScope real-time recognition over WebSocket.
     Dashscope,
+    /// Gemini batch transcription over the Interactions API.
+    Gemini,
+    /// Gemini live transcription over WebSocket.
+    GeminiLive,
 }
 
 /// Which backend to run, and how.
@@ -129,6 +133,8 @@ pub enum TtsBackendKind {
     Openai,
     /// DashScope speech synthesis over WebSocket.
     Dashscope,
+    /// Gemini speech synthesis over the Interactions API.
+    Gemini,
 }
 
 /// Which synthesis backend to run, and how.

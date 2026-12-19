@@ -54,10 +54,8 @@ pub(crate) struct LiveState {
     offset: Duration,
     /// The next utterance ID.
     next: u64,
-    /// The utterance in flight, if its interim text has started.
+    /// The utterance in flight, once an interim hypothesis started it.
     utterance: Option<UtteranceId>,
-    /// Its latest interim text.
-    interim: String,
     /// Where the utterance in flight started.
     current_start: Duration,
     /// Where the last segment ended.
@@ -92,7 +90,6 @@ impl LiveState {
             offset: Duration::ZERO,
             next: 0,
             utterance: None,
-            interim: String::new(),
             current_start: Duration::ZERO,
             last_end: Duration::ZERO,
             speaking: None,
@@ -269,13 +266,11 @@ impl LiveState {
             Event::Interim(text) => {
                 if !text.is_empty() {
                     let utterance = self.open();
-                    self.interim.clone_from(&text);
                     out.push(AsrEvent::Partial(Partial { utterance, text }));
                 }
             }
             Event::Final(text) => match self.utterance.take() {
                 Some(utterance) => {
-                    self.interim.clear();
                     if self.ended_awaiting == Some(utterance) {
                         self.ended_awaiting = None;
                     }
@@ -297,24 +292,25 @@ impl LiveState {
                 }
                 // Speech the service ended but sent no final transcript
                 // for still closes its utterance, empty: interim text
-                // is speculative and never promoted to a segment.
+                // is speculative and never promoted to a segment. This
+                // is the one place confirmed words can be missing: the
+                // service ended the speech and completed the
+                // generation, just without a transcript.
                 if let Some(utterance) = self.utterance.filter(|u| self.ended_awaiting == Some(*u))
                 {
                     self.utterance = None;
                     self.ended_awaiting = None;
-                    self.interim.clear();
                     let start = self.current_start;
                     out.push(self.segment(utterance, String::new(), start));
                     self.last_committed = None;
                 }
             }
-            Event::TurnComplete => {
-                if self.finishing {
-                    self.generation_at_finish = true;
-                }
-            }
-            // Errors fail the connection in the handler, not here.
-            Event::Error(_) => {}
+            // A turn-complete carries no transcript in transcription
+            // mode (the service was not observed to send one); the
+            // per-segment generation-complete above is the completion
+            // signal settling waits for. Errors fail the connection
+            // in the handler, not here.
+            Event::TurnComplete | Event::Error(_) => {}
         }
         self.report_activity(&mut out);
         out

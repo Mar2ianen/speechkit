@@ -136,8 +136,10 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// when the service warns it will close the connection, or at nine
 /// tenths of that limit, checked when audio is pushed: the old
 /// connection is wound down first, so its last segment is finalized by
-/// the service before it closes, and times and utterance IDs go on
-/// across connections. An idle stream past the limit is failed by the
+/// the service before it closes (speech the service ended without a
+/// final transcript closes empty; interim text is never promoted),
+/// and times and utterance IDs go on across connections. An idle
+/// stream past the limit is failed by the
 /// service closing it, retryably, keeping what was confirmed.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
@@ -353,9 +355,10 @@ impl LiveStream {
     /// (`last`) the session is done; otherwise the next connection
     /// carries the stream on. Interim text is never promoted to a
     /// segment: speech is committed by the service's final transcript,
-    /// or closes empty when the service ended it without one, so
-    /// audio the service has not transcribed is never silently
-    /// dropped either.
+    /// with one exception — speech the service itself ended whose
+    /// generation completed without a final closes empty. Audio
+    /// still in flight when the service does not finalize within the
+    /// timeout fails the session retryably instead.
     fn wind_down(&mut self, last: bool) -> Result<(), SpeechError> {
         self.conn.check()?;
         let timeout = self.config.timeout;

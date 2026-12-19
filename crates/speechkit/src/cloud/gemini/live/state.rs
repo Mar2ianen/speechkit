@@ -43,6 +43,9 @@ pub(crate) struct LiveState {
     closed: bool,
     /// A generation completed after the end of the audio was sent.
     generation_at_finish: bool,
+    /// When the end of the audio was sent, for the quiet intervals
+    /// above: quiet before finishing does not count toward settling.
+    finish_started: Instant,
     /// The last server event, for the quiet intervals above.
     last_event: Instant,
     /// Audio frames sent on this connection, at 16 kHz.
@@ -83,6 +86,7 @@ impl LiveState {
             finishing: false,
             closed: false,
             generation_at_finish: false,
+            finish_started: Instant::now(),
             last_event: Instant::now(),
             frames: 0,
             offset: Duration::ZERO,
@@ -147,9 +151,12 @@ impl LiveState {
     }
 
     /// The end of the audio is being sent; finals may still arrive.
+    /// The quiet intervals restart here, however long the service was
+    /// silent before.
     pub(crate) fn begin_finish(&mut self) {
         self.finishing = true;
         self.generation_at_finish = false;
+        self.finish_started = Instant::now();
     }
 
     /// Marks the session done, after everything settled.
@@ -169,7 +176,7 @@ impl LiveState {
         if self.frames == 0 {
             return true;
         }
-        let quiet = now.saturating_duration_since(self.last_event);
+        let quiet = now.saturating_duration_since(self.last_event.max(self.finish_started));
         (self.generation_at_finish && quiet >= GENERATION_QUIET) || quiet >= SILENCE_QUIET
     }
 
@@ -288,28 +295,22 @@ impl LiveState {
                 if self.finishing {
                     self.generation_at_finish = true;
                 }
-                // Speech that ended with no final transcript still
-                // closes its utterance, with the interim text it had.
+                // Speech the service ended but sent no final transcript
+                // for still closes its utterance, empty: interim text
+                // is speculative and never promoted to a segment.
                 if let Some(utterance) = self.utterance.filter(|u| self.ended_awaiting == Some(*u))
                 {
                     self.utterance = None;
                     self.ended_awaiting = None;
-                    let text = std::mem::take(&mut self.interim);
+                    self.interim.clear();
                     let start = self.current_start;
-                    out.push(self.segment(utterance, text, start));
+                    out.push(self.segment(utterance, String::new(), start));
                     self.last_committed = None;
                 }
             }
             Event::TurnComplete => {
                 if self.finishing {
                     self.generation_at_finish = true;
-                    if let Some(utterance) = self.utterance.take() {
-                        self.ended_awaiting = None;
-                        let text = std::mem::take(&mut self.interim);
-                        let start = self.current_start;
-                        out.push(self.segment(utterance, text, start));
-                        self.last_committed = None;
-                    }
                 }
             }
             // Errors fail the connection in the handler, not here.
@@ -418,16 +419,34 @@ mod tests {
     }
 
     #[test]
-    fn generation_without_final_closes_ended_speech_with_its_interim() {
+    fn generation_without_final_closes_ended_speech_empty() {
         let mut state = state();
         state.sent(16_000);
         state.on_event(Event::ActivityStarted(Duration::ZERO));
         state.on_event(Event::Interim("mumble".into()));
         state.on_event(Event::ActivityEnded(Duration::from_millis(800)));
+        // The interim text is speculative: without a final transcript
+        // the segment is empty, never the interim words.
         assert_eq!(
             texts(&state.on_event(Event::GenerationComplete)),
-            ["s0:mumble@0..1000"]
+            ["s0:@0..1000"]
         );
+    }
+
+    #[test]
+    fn finishing_does_not_inherit_quiet_from_before_the_finish() {
+        let mut state = state();
+        state.on_event(Event::SetupComplete);
+        state.sent(16_000);
+        // No server event for two seconds, then audio and finish at
+        // once: the pre-finish silence must not settle the session
+        // before the service can answer the end of the audio.
+        if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            state.last_event = earlier;
+        }
+        state.begin_finish();
+        assert!(!state.settled(Instant::now()));
+        assert!(state.settled(Instant::now() + Duration::from_millis(1_100)));
     }
 
     #[test]

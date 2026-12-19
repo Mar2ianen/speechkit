@@ -351,9 +351,11 @@ impl LiveStream {
     /// Asks the service to finalize the speech in flight, waits for
     /// it, and closes the connection. At the end of the stream
     /// (`last`) the session is done; otherwise the next connection
-    /// carries the stream on. Nothing is finalized client-side from
-    /// interim text: audio the service has not transcribed yet is
-    /// never silently dropped.
+    /// carries the stream on. Interim text is never promoted to a
+    /// segment: speech is committed by the service's final transcript,
+    /// or closes empty when the service ended it without one, so
+    /// audio the service has not transcribed is never silently
+    /// dropped either.
     fn wind_down(&mut self, last: bool) -> Result<(), SpeechError> {
         self.conn.check()?;
         let timeout = self.config.timeout;

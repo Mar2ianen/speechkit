@@ -69,6 +69,11 @@ enum Mode {
         later_final: bool,
     },
     CloseCode(u16),
+    /// Record the actual wire bytes across a lifetime rotation. The second
+    /// connection either finalizes its own audio or stays completely silent.
+    RotationAudio {
+        second_final: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +89,14 @@ struct Observations {
     setups: usize,
     audio: Vec<(Instant, usize)>,
     end: Vec<Instant>,
+    rotation_wire: Vec<Vec<WireObservation>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WireObservation {
+    Setup(Value),
+    Audio(Vec<i16>),
+    End,
 }
 
 /// Emulates the Live protocol as observed from the real service.
@@ -144,6 +157,7 @@ async fn serve_session(
     let mut warned = false;
     let mut frames = 0_usize;
     let mut finishing = false;
+    let mut rotation_connection = None;
     loop {
         let next = if !finishing
             && matches!(
@@ -185,7 +199,17 @@ async fn serve_session(
         let request: Value = serde_json::from_str(&text).unwrap();
         let mut replies = Vec::new();
         if request.get("setup").is_some() {
-            observed.lock().unwrap().setups += 1;
+            {
+                let mut observations = observed.lock().unwrap();
+                observations.setups += 1;
+                if matches!(mode, Mode::RotationAudio { .. }) {
+                    assert!(rotation_connection.is_none());
+                    rotation_connection = Some(observations.rotation_wire.len());
+                    observations
+                        .rotation_wire
+                        .push(vec![WireObservation::Setup(request["setup"].clone())]);
+                }
+            }
             assert_eq!(request["setup"]["model"], "models/gemini-transcribe-live-1");
             assert_eq!(
                 request["setup"]["generationConfig"]["responseModalities"],
@@ -224,6 +248,24 @@ async fn serve_session(
                 .unwrap()
                 .audio
                 .push((Instant::now(), decoded.len() / 2));
+            if matches!(mode, Mode::RotationAudio { .. }) {
+                let connection = rotation_connection.unwrap();
+                let pcm: Vec<_> = decoded
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
+                    .collect();
+                observed.lock().unwrap().rotation_wire[connection]
+                    .push(WireObservation::Audio(pcm));
+                if connection == 0 && frames == 1_600 {
+                    replies.push(final_reply("First marker."));
+                }
+                if !send(&mut ws, replies).await {
+                    return;
+                }
+                continue;
+            }
             if matches!(
                 mode,
                 Mode::OverlappingSettles
@@ -386,7 +428,8 @@ async fn serve_session(
                 Mode::NoSpeech
                 | Mode::IdleClose
                 | Mode::DelayedUnannounced
-                | Mode::SeparatedFinals => {}
+                | Mode::SeparatedFinals
+                | Mode::RotationAudio { .. } => {}
                 _ => {
                     replies.push(json!({
                         "serverContent": {"interimInputTranscription": {"text": "hello"}}
@@ -397,6 +440,17 @@ async fn serve_session(
         } else if request["realtimeInput"]["audioStreamEnd"].as_bool() == Some(true) {
             finishing = true;
             observed.lock().unwrap().end.push(Instant::now());
+            if let Mode::RotationAudio { second_final } = mode {
+                let connection = rotation_connection.unwrap();
+                observed.lock().unwrap().rotation_wire[connection].push(WireObservation::End);
+                if connection == 1 && second_final {
+                    replies.push(final_reply("Second marker."));
+                }
+                if !send(&mut ws, replies).await {
+                    return;
+                }
+                continue;
+            }
             if matches!(mode, Mode::LateFinal) {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -1118,6 +1172,143 @@ fn check_continuous_history(later_final: bool) {
         })
         .collect();
     assert_eq!(segments, expected.segments);
+}
+
+// Use exactly representable PCM samples. Adjacent blocks differ in sign and
+// magnitude, so count-only or zero-only substitution cannot pass this witness.
+fn rotation_marker(positive: bool) -> Vec<i16> {
+    (0..1_600)
+        .map(|i| {
+            let value = i16::try_from(i + 1).unwrap();
+            if positive { value } else { -value * 2 }
+        })
+        .collect()
+}
+
+fn rotation_samples(pcm: &[i16]) -> Vec<f32> {
+    pcm.iter()
+        .map(|&sample| f32::from(sample) / 32_768.0)
+        .collect()
+}
+
+fn assert_rotation_wire(observed: &Observations, first: &[i16], second: &[i16]) {
+    assert_eq!(observed.setups, 2);
+    assert_eq!(observed.end.len(), 2);
+    assert_eq!(observed.rotation_wire.len(), 2);
+    let first_wire = &observed.rotation_wire[0];
+    let second_wire = &observed.rotation_wire[1];
+    let setup = first_wire
+        .first()
+        .and_then(|event| match event {
+            WireObservation::Setup(setup) => Some(setup),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        first_wire.as_slice(),
+        [
+            WireObservation::Setup(setup.clone()),
+            WireObservation::Audio(first.to_vec()),
+            WireObservation::Audio(vec![0; 1_600]),
+            WireObservation::End,
+        ]
+    );
+    assert_eq!(
+        second_wire.as_slice(),
+        [
+            WireObservation::Setup(setup.clone()),
+            WireObservation::Audio(second.to_vec()),
+            WireObservation::End,
+        ]
+    );
+}
+
+fn check_rotation_wire(second_final: bool) {
+    let server = server(Mode::RotationAudio { second_final });
+    // Leave scheduling headroom before the first wire barrier on loaded CI.
+    let lifetime = Duration::from_secs(2);
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_connection_limit(lifetime)
+            .with_timeout(Duration::from_secs(1))
+            .with_finish_quiet(Duration::from_millis(50)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(3))
+        .unwrap();
+    let mut updates = session.updates();
+    let mut observed = Vec::new();
+    let first = rotation_marker(true);
+    let second = rotation_marker(false);
+    session.push(rotation_samples(&first), secs(3)).unwrap();
+    wait_for_transcript_update(&mut updates, &mut observed, true);
+    session.push(vec![0.0; 1_600], secs(3)).unwrap();
+    assert!(eventually(Duration::from_secs(1), || {
+        server
+            .observed
+            .lock()
+            .unwrap()
+            .rotation_wire
+            .first()
+            .is_some_and(|wire| wire.len() == 3)
+    }));
+    // The wire barrier proves the first marker AND the following silence
+    // arrived before the wait. Waiting one entire configured lifetime from
+    // that barrier guarantees a due rotation before the next audio block.
+    // No application event, goAway, or artificial VAD triggers this rotation.
+    std::thread::sleep(lifetime);
+    session.push(rotation_samples(&second), secs(3)).unwrap();
+    let transcript = session.finish(secs(3)).unwrap();
+    loop {
+        let event = updates.recv(secs(3)).unwrap();
+        if let AsrUpdate::Closed(result) = event {
+            assert_eq!(result.unwrap(), transcript);
+            break;
+        }
+        observed.push(event);
+    }
+    assert!(observed.iter().all(|e| matches!(e, AsrUpdate::Segment(_))));
+    let committed: Vec<_> = observed
+        .into_iter()
+        .filter_map(|e| match e {
+            AsrUpdate::Segment(segment) => Some(segment),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(committed, transcript.segments);
+    assert_eq!(transcript.duration, Duration::from_millis(300));
+    assert_eq!(committed.len(), if second_final { 2 } else { 1 });
+    assert_eq!(committed[0].utterance.0, 0);
+    assert_eq!(committed[0].text, "First marker.");
+    assert_eq!(committed[0].start, Duration::ZERO);
+    assert_eq!(committed[0].end, Duration::from_millis(100));
+    if second_final {
+        assert_eq!(committed[1].utterance.0, 1);
+        assert_eq!(committed[1].text, "Second marker.");
+        assert_eq!(committed[1].start, Duration::from_millis(100));
+        assert_eq!(committed[1].end, Duration::from_millis(300));
+    }
+    assert!(eventually(Duration::from_secs(1), || server
+        .closed
+        .load(Ordering::SeqCst)
+        == 2));
+    assert_rotation_wire(&server.observed.lock().unwrap(), &first, &second);
+}
+
+#[test]
+fn lifetime_rotation_preserves_exact_pcm_and_final_history() {
+    check_rotation_wire(true);
+}
+
+#[test]
+fn lifetime_rotation_with_no_provider_reply_preserves_only_confirmed_history() {
+    // The same exact second-connection audio reaches our local mock but
+    // the mock sends no transcript. Quiet finish is an observation heuristic,
+    // not proof of provider transcription. No new text may be invented.
+    check_rotation_wire(false);
 }
 
 #[test]

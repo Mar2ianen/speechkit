@@ -11,10 +11,10 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::Engine as _;
@@ -51,6 +51,21 @@ enum Mode {
     NoSpeech,
     /// Delays its final answer to the end of the audio.
     LateFinal,
+    DelayedUnannounced,
+    SeparatedFinals,
+    IdleClose,
+    IdleCloseCode(u16),
+    IdleDrop,
+    OngoingFinals,
+    OverlappingSpeech,
+    LateInterimAfterEnd,
+    CloseCode(u16),
+}
+
+#[derive(Default)]
+struct Observations {
+    audio: Vec<(Instant, usize)>,
+    end: Vec<Instant>,
 }
 
 /// Emulates the Live protocol as observed from the real service.
@@ -59,8 +74,9 @@ async fn session(
     mode: Mode,
     closed: Arc<AtomicUsize>,
     warned: Arc<std::sync::atomic::AtomicBool>,
+    observed: Arc<Mutex<Observations>>,
 ) {
-    serve_session(stream, mode, warned).await;
+    serve_session(stream, mode, warned, observed).await;
     closed.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -72,18 +88,31 @@ fn activity(kind: &str, offset_secs: f64) -> Value {
     clippy::result_large_err,
     reason = "tungstenite's handshake callback fixes the error type to an HTTP response"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one mock connection keeps the ordered protocol scenario visible"
+)]
 async fn serve_session(
     stream: tokio::net::TcpStream,
     mode: Mode,
     warned_globally: Arc<std::sync::atomic::AtomicBool>,
+    observed: Arc<Mutex<Observations>>,
 ) {
     let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
         stream,
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-            let uri = request.uri().to_string();
             assert!(
-                uri.contains("key=AIza-test"),
-                "the key must ride the handshake URL, never a header: {uri}"
+                request
+                    .uri()
+                    .query()
+                    .is_none_or(|query| !query.contains("key="))
+            );
+            assert_eq!(
+                request
+                    .headers()
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok()),
+                Some("AIza-test")
             );
             Ok(response)
         },
@@ -96,7 +125,42 @@ async fn serve_session(
     let mut started = false;
     let mut warned = false;
     let mut frames = 0_usize;
-    while let Some(Ok(message)) = ws.next().await {
+    let mut finishing = false;
+    loop {
+        let next = if !finishing
+            && matches!(
+                mode,
+                Mode::IdleClose | Mode::IdleCloseCode(_) | Mode::IdleDrop
+            ) {
+            if let Ok(next) = tokio::time::timeout(Duration::from_millis(400), ws.next()).await {
+                next
+            } else {
+                if matches!(mode, Mode::IdleDrop) {
+                    return;
+                }
+                let code = match mode {
+                    Mode::IdleCloseCode(code) => code,
+                    _ => 1008,
+                };
+                let _ = ws
+                    .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: code.into(),
+                        reason: "idle".into(),
+                    }))
+                    .await;
+                return;
+            }
+        } else {
+            ws.next().await
+        };
+        let Some(Ok(message)) = next else {
+            return;
+        };
+        if matches!(message, Message::Close(_)) {
+            // Flush the peer's close response before leaving the connection.
+            let _ = ws.flush().await;
+            return;
+        }
         let Message::Text(text) = message else {
             continue;
         };
@@ -108,6 +172,15 @@ async fn serve_session(
                 request["setup"]["generationConfig"]["responseModalities"],
                 json!(["TEXT"])
             );
+            if let Mode::CloseCode(code) = mode {
+                let _ = ws
+                    .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: code.into(),
+                        reason: "AIza-test rejected".into(),
+                    }))
+                    .await;
+                return;
+            }
             replies.push(json!({"setupComplete": {}}));
         } else if let Some(audio) = request["realtimeInput"]["audio"].as_object() {
             match mode {
@@ -127,7 +200,59 @@ async fn serve_session(
                 .unwrap();
             assert!(!decoded.is_empty() && decoded.len() % 2 == 0);
             frames += decoded.len() / 2;
-            if !started && !matches!(mode, Mode::NoSpeech) {
+            observed
+                .lock()
+                .unwrap()
+                .audio
+                .push((Instant::now(), decoded.len() / 2));
+            if matches!(mode, Mode::OverlappingSpeech | Mode::LateInterimAfterEnd) {
+                let mut events = vec![activity("ACTIVITY_START", 0.0)];
+                if matches!(mode, Mode::OverlappingSpeech) {
+                    events.push(
+                        json!({"serverContent":{"interimInputTranscription":{"text":"first"}}}),
+                    );
+                }
+                events.push(activity("ACTIVITY_END", 0.05));
+                if matches!(mode, Mode::OverlappingSpeech) {
+                    events.push(activity("ACTIVITY_START", 0.06));
+                } else {
+                    events.push(
+                        json!({"serverContent":{"interimInputTranscription":{"text":"late"}}}),
+                    );
+                }
+                if !send(&mut ws, events).await {
+                    return;
+                }
+                continue;
+            }
+            if matches!(mode, Mode::OngoingFinals) {
+                let begin = (frames - decoded.len() / 2) as f64 / 16_000.0;
+                let end = frames as f64 / 16_000.0;
+                if !send(
+                    &mut ws,
+                    vec![
+                        activity("ACTIVITY_START", begin),
+                        json!({"serverContent":{"interimInputTranscription":{"text":"now"}}}),
+                        final_reply("Now."),
+                        activity("ACTIVITY_END", end),
+                        json!({"serverContent":{"generationComplete":true}}),
+                    ],
+                )
+                .await
+                {
+                    return;
+                }
+                continue;
+            }
+            if !started
+                && !matches!(
+                    mode,
+                    Mode::NoSpeech
+                        | Mode::DelayedUnannounced
+                        | Mode::SeparatedFinals
+                        | Mode::IdleClose
+                )
+            {
                 started = true;
                 replies.push(activity("ACTIVITY_START", 0.0));
             }
@@ -147,7 +272,10 @@ async fn serve_session(
                         "serverContent": {"interimInputTranscription": {"text": "hel"}}
                     }));
                 }
-                Mode::NoSpeech => {}
+                Mode::NoSpeech
+                | Mode::IdleClose
+                | Mode::DelayedUnannounced
+                | Mode::SeparatedFinals => {}
                 _ => {
                     replies.push(json!({
                         "serverContent": {"interimInputTranscription": {"text": "hello"}}
@@ -156,8 +284,37 @@ async fn serve_session(
                 }
             }
         } else if request["realtimeInput"]["audioStreamEnd"].as_bool() == Some(true) {
+            finishing = true;
+            observed.lock().unwrap().end.push(Instant::now());
             if matches!(mode, Mode::LateFinal) {
                 tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if matches!(mode, Mode::DelayedUnannounced | Mode::SeparatedFinals) {
+                if matches!(mode, Mode::SeparatedFinals)
+                    && !send(
+                        &mut ws,
+                        vec![
+                            final_reply("one."),
+                            json!({"serverContent": {"generationComplete": true}}),
+                        ],
+                    )
+                    .await
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                if !send(
+                    &mut ws,
+                    vec![
+                        final_reply("two."),
+                        json!({"serverContent": {"generationComplete": true}}),
+                    ],
+                )
+                .await
+                {
+                    return;
+                }
+                continue;
             }
             let secs = frames as f64 / 16_000.0;
             replies.extend(stream_end_replies(mode, pending, started, warned, secs));
@@ -221,6 +378,7 @@ struct Server {
     url: String,
     /// Connections the server has seen end.
     closed: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Observations>>,
 }
 
 fn server(mode: Mode) -> Server {
@@ -237,12 +395,20 @@ fn server(mode: Mode) -> Server {
         listener.local_addr().unwrap()
     );
     let closed = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Observations::default()));
     runtime.spawn({
         let closed = closed.clone();
+        let observed = observed.clone();
         let warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(session(stream, mode, closed.clone(), warned.clone()));
+                tokio::spawn(session(
+                    stream,
+                    mode,
+                    closed.clone(),
+                    warned.clone(),
+                    observed.clone(),
+                ));
             }
         }
     });
@@ -250,6 +416,7 @@ fn server(mode: Mode) -> Server {
         _runtime: runtime,
         url,
         closed,
+        observed,
     }
 }
 
@@ -267,9 +434,8 @@ fn engine(url: &str, runtime: &CloudRuntime) -> AsrEngine {
     AsrEngine::new(backend)
 }
 
-/// Streams `audio` through a session at 16 kHz in 100 ms blocks, half
-/// as fast as real time, and collects its events. The pause lets the
-/// reader task deliver replies (and a `goAway`) before the next chunk.
+/// Streams `audio` through a session in 100 ms blocks and collects events;
+/// the backend enforces realtime pacing.
 fn events_of(backend: &dyn AsrBackend, audio: &[f32]) -> Vec<AsrEvent> {
     let sent = Collected::default();
     let mut stream = backend.open(&options(), sent.events()).unwrap();
@@ -279,6 +445,11 @@ fn events_of(backend: &dyn AsrBackend, audio: &[f32]) -> Vec<AsrEvent> {
     }
     stream.finish().unwrap();
     drop(stream);
+    assert!(
+        sent.failure().is_none(),
+        "unexpected asynchronous session failure: {:?}",
+        sent.failure()
+    );
     sent.take()
 }
 
@@ -443,6 +614,208 @@ fn a_late_final_still_lands_before_the_session_ends() {
 }
 
 #[test]
+fn unannounced_late_and_separated_finals_are_not_lost() {
+    for (mode, expected) in [
+        (Mode::DelayedUnannounced, vec![(0, "two.".to_owned())]),
+        (
+            Mode::SeparatedFinals,
+            vec![(0, "one.".to_owned()), (1, "two.".to_owned())],
+        ),
+    ] {
+        let server = server(mode);
+        let backend =
+            GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap())
+                .unwrap();
+        assert_eq!(segments(&events_of(&backend, &tone(1_600))), expected);
+    }
+}
+
+#[test]
+fn bulk_input_is_paced_by_the_backend() {
+    let server = server(Mode::Normal);
+    let backend =
+        GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+    let col = Collected::default();
+    let mut stream = backend.open(&options(), col.events()).unwrap();
+    let start = std::time::Instant::now();
+    stream.accept(&tone(4_800)).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(190));
+    stream.finish().unwrap();
+    drop(stream);
+    assert!(col.failure().is_none());
+    assert_eq!(segments(&col.take()), [(0, "hello world".to_owned())]);
+    let observed = server.observed.lock().unwrap();
+    assert_eq!(
+        observed
+            .audio
+            .iter()
+            .map(|(_, frames)| *frames)
+            .collect::<Vec<_>>(),
+        [1600; 3]
+    );
+    for pair in observed.audio.windows(2) {
+        assert!(pair[1].0.duration_since(pair[0].0) >= Duration::from_millis(70));
+    }
+    assert_eq!(observed.end.len(), 1);
+    assert!(observed.end[0].duration_since(observed.audio[2].0) >= Duration::from_millis(70));
+}
+
+#[test]
+fn invalid_setup_close_codes_are_not_retryable_and_reasons_are_private() {
+    for code in [1007, 1008, 1011] {
+        let server = server(Mode::CloseCode(code));
+        let backend =
+            GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap())
+                .unwrap();
+        let col = Collected::default();
+        let error = backend
+            .open(&options(), col.events())
+            .err()
+            .expect("setup rejected");
+        assert_eq!(error.retryable(), code == 1011);
+        let text = format!("{error:?} {error} {:?}", std::error::Error::source(&error));
+        assert!(!text.contains("AIza-test"));
+        assert!(text.contains(&code.to_string()));
+    }
+}
+
+#[test]
+fn idle_close_without_pending_speech_can_resume() {
+    let server = server(Mode::IdleClose);
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url).with_idle_limit(Duration::from_millis(100)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let col = Collected::default();
+    let mut stream = backend.open(&options(), col.events()).unwrap();
+    assert!(eventually(Duration::from_secs(2), || server
+        .closed
+        .load(Ordering::SeqCst)
+        == 1));
+    assert!(col.failure().is_none());
+    stream.accept(&tone(1_600)).unwrap();
+    stream.finish().unwrap();
+    drop(stream);
+    assert!(col.failure().is_none());
+}
+
+#[test]
+fn idle_does_not_hide_unexpected_peer_failures() {
+    for (mode, retryable) in [
+        (Mode::IdleCloseCode(1007), false),
+        (Mode::IdleCloseCode(1011), true),
+        (Mode::IdleDrop, true),
+    ] {
+        let server = server(mode);
+        let backend = GeminiLiveTranscribe::new(
+            config(&server.url).with_idle_limit(Duration::from_millis(100)),
+            CloudRuntime::owned(1).unwrap(),
+        )
+        .unwrap();
+        let col = Collected::default();
+        let mut stream = backend.open(&options(), col.events()).unwrap();
+        assert!(eventually(Duration::from_secs(2), || col
+            .failure()
+            .is_some()));
+        assert_eq!(
+            stream.accept(&tone(1_600)).unwrap_err().retryable(),
+            retryable
+        );
+        assert_eq!(server.closed.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn repeated_lifetime_rotations_preserve_distinct_utterances() {
+    let server = server(Mode::Normal);
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_connection_limit(Duration::from_millis(220))
+            .with_finish_quiet(Duration::from_millis(50)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let events = events_of(&backend, &tone(12_800));
+    check_activity(&events);
+    let segments = segments(&events);
+    assert!(segments.len() >= 3, "{segments:?}");
+    assert!(
+        segments
+            .iter()
+            .enumerate()
+            .all(|(i, (id, text))| *id == i as u64 && text == "hello world")
+    );
+}
+
+#[test]
+fn ongoing_finals_account_for_all_submitted_frames() {
+    let server = server(Mode::OngoingFinals);
+    let backend =
+        GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+    let events = events_of(&backend, &tone(4_800));
+    check_activity(&events);
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|e| {
+            if let AsrEvent::Segment(s) = e {
+                Some((s.utterance.0, s.start, s.end))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        (0..3)
+            .map(|id| (
+                id,
+                Duration::from_millis(id * 100),
+                Duration::from_millis((id + 1) * 100)
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn idle_close_with_pending_speech_is_a_failure() {
+    let server = server(Mode::IdleCloseCode(1008));
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url).with_idle_limit(Duration::from_millis(100)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let col = Collected::default();
+    let mut stream = backend.open(&options(), col.events()).unwrap();
+    stream.accept(&tone(1_600)).unwrap();
+    assert!(eventually(Duration::from_secs(2), || col
+        .failure()
+        .is_some()));
+    assert!(stream.finish().is_err());
+}
+
+#[test]
+fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segments() {
+    for mode in [Mode::OverlappingSpeech, Mode::LateInterimAfterEnd] {
+        let server = server(mode);
+        let backend = GeminiLiveTranscribe::new(
+            config(&server.url)
+                .with_timeout(Duration::from_secs(1))
+                .with_finish_quiet(Duration::from_millis(100)),
+            CloudRuntime::owned(1).unwrap(),
+        )
+        .unwrap();
+        let col = Collected::default();
+        let mut stream = backend.open(&options(), col.events()).unwrap();
+        stream.accept(&tone(1_600)).unwrap();
+        let error = stream.finish().unwrap_err();
+        assert!(error.retryable());
+        drop(stream);
+        assert!(segments(&col.take()).is_empty());
+    }
+}
+
+#[test]
 fn a_silence_only_session_finishes_empty() {
     let server = server(Mode::NoSpeech);
     let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
@@ -497,7 +870,7 @@ fn server_errors_fail_the_session() {
     let _ = session.push(tone(1_600), secs(10));
     let failure = session.finish(secs(10)).unwrap_err();
     let message = format!("{}", std::error::Error::source(&failure.error).unwrap());
-    assert!(message.contains("quota"), "{message}");
+    assert!(message.contains("RESOURCE_EXHAUSTED"), "{message}");
     assert!(failure.error.retryable(), "{}", failure.error);
 }
 
@@ -561,7 +934,17 @@ fn unreachable_server_is_retryable() {
 fn contract_offline() {
     let server = server(Mode::Normal);
     let runtime = CloudRuntime::owned(2).unwrap();
-    run_asr_contract(|| engine(&server.url, &runtime));
+    // The generic 100-round slot test uses a deterministic immediate local
+    // peer; default finishing quiet is covered separately by delayed-final tests.
+    run_asr_contract(|| {
+        AsrEngine::new(
+            GeminiLiveTranscribe::new(
+                config(&server.url).with_finish_quiet(Duration::from_millis(100)),
+                runtime.clone(),
+            )
+            .unwrap(),
+        )
+    });
 }
 
 /// Only a real key can answer whether the live service confirms a

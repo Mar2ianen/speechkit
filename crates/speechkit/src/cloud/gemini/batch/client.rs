@@ -15,7 +15,11 @@ use crate::{
 };
 
 use super::protocol::{self, BACKEND, MAX_HINTS};
-use crate::cloud::{CloudRuntime, gemini::GEMINI_API, http::transport};
+use crate::cloud::{
+    CloudRuntime,
+    gemini::{GEMINI_API, api_key_headers},
+    http::transport,
+};
 
 /// Bytes of a PCM16 WAV header.
 const WAV_HEADER: usize = 44;
@@ -148,6 +152,7 @@ impl GeminiTranscribe {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .default_headers(api_key_headers(&config.api_key)?)
             .build()
             .map_err(|e| SpeechError::backend(BACKEND, false, e))?;
         let mut caps = AsrCapabilities::new(SampleRate::HZ_16000);
@@ -205,7 +210,6 @@ impl GeminiTranscribe {
             .client
             .post(inner.url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("x-goog-api-key", config.api_key.expose())
             .body(body);
         tracing::debug!(
             backend = BACKEND,

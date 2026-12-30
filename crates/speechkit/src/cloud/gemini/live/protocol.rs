@@ -1,13 +1,11 @@
 //! Live API events: pure encoding and decoding.
 
-use std::time::Duration;
+use std::{fmt::Write as _, time::Duration};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::{SpeechError, audio::pcm16_bytes};
-
-use crate::cloud::ws::{field, server_error};
 
 /// The backend name used in errors.
 pub(crate) const BACKEND: &str = "gemini-live";
@@ -88,7 +86,7 @@ pub(crate) enum Event {
 fn offset(value: &Value) -> Option<Duration> {
     let text = value.as_str()?.strip_suffix('s')?;
     let seconds: f64 = text.parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// Decodes one server message into the events it carries, in order.
@@ -102,18 +100,30 @@ pub(crate) fn parse(value: &Value) -> Vec<Event> {
         events.push(Event::GoAway);
     }
     if let Some(error) = value.get("error") {
-        let retryable = error["code"]
+        let code = error["code"]
             .as_u64()
-            .is_some_and(|code| code == 429 || code >= 500)
-            || field(&error["status"]).is_some_and(|status| {
-                status.contains("RESOURCE_EXHAUSTED") || status.contains("UNAVAILABLE")
-            });
-        events.push(Event::Error(server_error(
-            BACKEND,
-            "the server reported an error",
-            &error["code"],
-            &error["message"],
-            retryable,
+            .filter(|code| (100..=599).contains(code));
+        let status = match error["status"].as_str() {
+            Some("RESOURCE_EXHAUSTED") => Some("RESOURCE_EXHAUSTED"),
+            Some("UNAVAILABLE") => Some("UNAVAILABLE"),
+            Some("INVALID_ARGUMENT") => Some("INVALID_ARGUMENT"),
+            Some("UNAUTHENTICATED") => Some("UNAUTHENTICATED"),
+            Some("PERMISSION_DENIED") => Some("PERMISSION_DENIED"),
+            _ => None,
+        };
+        let retryable = code.is_some_and(|code| code == 408 || code == 429 || code >= 500)
+            || matches!(status, Some("RESOURCE_EXHAUSTED" | "UNAVAILABLE"));
+        // Never echo arbitrary server text, which can reflect credentials.
+        let mut detail = "the server reported an error".to_owned();
+        if let Some(code) = code {
+            let _ = write!(detail, " (code {code})");
+        }
+        if let Some(status) = status {
+            detail.push(' ');
+            detail.push_str(status);
+        }
+        events.push(Event::Error(SpeechError::backend(
+            BACKEND, retryable, detail,
         )));
         return events;
     }
@@ -178,6 +188,13 @@ mod tests {
         );
         assert_eq!(audio["realtimeInput"]["audio"]["data"], "AEA=");
         assert_eq!(audio_stream_end()["realtimeInput"]["audioStreamEnd"], true);
+    }
+
+    #[test]
+    fn offsets_outside_duration_range_are_ignored() {
+        for value in ["1e100s", "-1s", "NaNs", "infs"] {
+            assert!(offset(&json!(value)).is_none());
+        }
     }
 
     #[test]

@@ -482,6 +482,11 @@ pub fn check_activity(events: &[AsrEvent]) {
                     context()
                 );
                 speaking = false;
+                assert!(
+                    !named.contains(&utterance.0),
+                    "two speech intervals named the same utterance: {}",
+                    context()
+                );
                 named.push(utterance.0);
             }
             AsrEvent::ActivityKnown { through } => {
@@ -529,3 +534,29 @@ pub fn run_asr_contract(make: impl Fn() -> AsrEngine) {
 }
 
 pub mod faults;
+
+#[cfg(test)]
+mod activity_oracle_tests {
+    use super::*;
+    use speechkit::asr::UtteranceId;
+
+    #[test]
+    #[should_panic(expected = "two speech intervals named the same utterance")]
+    fn duplicate_uncommitted_end_ids_are_not_accepted() {
+        let id = UtteranceId(0);
+        let d = Duration::from_millis;
+        let events = [
+            AsrEvent::SpeechStarted { at: d(0) },
+            AsrEvent::SpeechEnded {
+                at: d(100),
+                utterance: id,
+            },
+            AsrEvent::SpeechStarted { at: d(200) },
+            AsrEvent::SpeechEnded {
+                at: d(300),
+                utterance: id,
+            },
+        ];
+        check_activity(&events);
+    }
+}

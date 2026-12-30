@@ -137,24 +137,54 @@ pub(crate) enum Incoming {
     ),
 }
 
+/// A socket termination retains its structured close code separately from the
+/// sanitized error; protocol and transport failures are not peer close frames.
+pub(crate) struct SocketEnd {
+    error: SpeechError,
+    #[cfg_attr(
+        not(feature = "gemini"),
+        expect(dead_code, reason = "Gemini classifies the explicit idle close code")
+    )]
+    pub(crate) close_code: Option<u16>,
+}
+
+impl From<SpeechError> for SocketEnd {
+    fn from(error: SpeechError) -> Self {
+        Self {
+            error,
+            close_code: None,
+        }
+    }
+}
+
 /// Decodes what the socket yielded: `Ok(None)` for a control frame, which
 /// tungstenite answers itself, and an error once the connection ends.
 fn decode(
     backend: &'static str,
     message: Option<Result<Message, WsError>>,
-) -> Result<Option<Incoming>, SpeechError> {
+) -> Result<Option<Incoming>, SocketEnd> {
     match message {
-        None => Err(SpeechError::backend(backend, true, "the connection closed")),
-        Some(Err(error)) => Err(failure(backend, &error)),
+        None => Err(SpeechError::backend(backend, true, "the connection closed").into()),
+        Some(Err(error)) => Err(failure(backend, &error).into()),
         Some(Ok(Message::Text(text))) => serde_json::from_str(&text)
             .map(|value| Some(Incoming::Json(value)))
-            .map_err(|_| SpeechError::backend(backend, false, "a message is not valid JSON")),
+            .map_err(|_| {
+                SpeechError::backend(backend, false, "a message is not valid JSON").into()
+            }),
         Some(Ok(Message::Binary(bytes))) => Ok(Some(Incoming::Binary(bytes.to_vec()))),
-        Some(Ok(Message::Close(_))) => Err(SpeechError::backend(
-            backend,
-            true,
-            "the server closed the connection",
-        )),
+        Some(Ok(Message::Close(frame))) => {
+            // Never reflect peer-provided close reason text.
+            let code = frame.map(|frame| u16::from(frame.code));
+            let retryable = !matches!(code, Some(1002 | 1003 | 1007 | 1008 | 1009 | 1010));
+            let message = code.map_or_else(
+                || "the server closed the connection".to_owned(),
+                |code| format!("the server closed the connection (code {code})"),
+            );
+            Err(SocketEnd {
+                error: SpeechError::backend(backend, retryable, message),
+                close_code: code,
+            })
+        }
         Some(Ok(_)) => Ok(None),
     }
 }
@@ -220,8 +250,7 @@ impl Ws {
     }
 
     /// Connects to `endpoint`, sending `auth` as a header plus `headers`.
-    /// With `auth` none, credentials travel in the endpoint itself, as the
-    /// Gemini Live API expects them in its `key` query parameter.
+    /// The authentication header is marked sensitive before transmission.
     pub(crate) fn connect_with_auth(
         runtime: CloudRuntime,
         backend: &'static str,
@@ -327,7 +356,7 @@ impl Ws {
         if matches!(message, Some(Ok(Message::Close(_)))) {
             self.socket = None;
         }
-        decode(backend, message)
+        decode(backend, message).map_err(|end| end.error)
     }
 
     /// Closes the connection politely, ignoring failures.
@@ -348,6 +377,11 @@ pub(crate) trait Handler: Send + 'static {
 
     /// Whether the connection may end now without it being an error.
     fn may_close(&self) -> bool;
+
+    /// Whether this particular socket termination is an expected close.
+    fn accepts_end(&self, _end: &SocketEnd) -> bool {
+        self.may_close()
+    }
 
     /// The connection ended with `error`, between calls or in one.
     fn failed(&mut self, error: &SpeechError);
@@ -380,6 +414,9 @@ impl<H> Reader<H> {
         H: Handler,
     {
         let mut state = self.lock();
+        if state.dropped {
+            return;
+        }
         state.handler.failed(&error);
         state.error = Some(error);
         state.ended = true;
@@ -391,7 +428,7 @@ impl<H> Reader<H> {
 impl<H: Handler> Reader<H> {
     /// Hands one message, or the error that ended the connection, to the
     /// handler. Returns whether the connection has ended.
-    fn handle(&self, message: Result<Incoming, SpeechError>) -> bool {
+    fn handle(&self, message: Result<Incoming, SocketEnd>) -> bool {
         let mut state = self.lock();
         if state.dropped {
             return true;
@@ -400,8 +437,8 @@ impl<H: Handler> Reader<H> {
         let gone = message.is_err();
         let outcome = match message {
             Ok(message) => state.handler.on_message(message),
-            Err(_) if state.handler.may_close() => Ok(()),
-            Err(error) => Err(error),
+            Err(end) if state.handler.accepts_end(&end) => Ok(()),
+            Err(end) => Err(end.error),
         };
         let failed = outcome.is_err();
         if let Err(error) = outcome {
@@ -525,6 +562,74 @@ impl<H: Handler> Pushed<H> {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
+    }
+
+    /// Runs a state update atomically with the reader's termination status.
+    #[cfg(feature = "gemini")]
+    pub(crate) fn update<R>(&self, f: impl FnOnce(&mut H, bool) -> R) -> Result<R, SpeechError> {
+        let mut state = self.reader.lock();
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        let ended = state.ended;
+        Ok(f(&mut state.handler, ended))
+    }
+
+    /// Verify the final state and irrevocably seal this reader in the same lock.
+    #[cfg(feature = "gemini")]
+    pub(crate) fn seal_if(&self, ready: impl FnOnce(&mut H) -> bool) -> Result<bool, SpeechError> {
+        let mut state = self.reader.lock();
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if !ready(&mut state.handler) {
+            return Ok(false);
+        }
+        state.dropped = true;
+        Ok(true)
+    }
+
+    /// Send audio, then record its successful submission before any response
+    /// can run in the handler. This never accounts a failed send.
+    #[cfg(feature = "gemini")]
+    pub(crate) fn send_json_then(
+        &mut self,
+        value: &Value,
+        timeout: Duration,
+        sent: impl FnOnce(&mut H),
+    ) -> Result<(), SpeechError> {
+        let reader = self.reader.clone();
+        let mut state = reader.lock();
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if state.ended || state.dropped {
+            return Err(SpeechError::backend(
+                self.backend,
+                true,
+                "the connection is closed",
+            ));
+        }
+        self.send_json(value, timeout)?;
+        sent(&mut state.handler);
+        Ok(())
+    }
+
+    /// Stop the sealed old reader before constructing a continuation.
+    #[cfg(feature = "gemini")]
+    pub(crate) fn stop_reader(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = self.runtime.block_on(task);
+        }
+        self.reader.lock().dropped = true;
+    }
+
+    /// The peer ended this connection without a recorded failure.
+    #[cfg(feature = "gemini")]
+    pub(crate) fn ended_cleanly(&self) -> bool {
+        let state = self.reader.lock();
+        state.ended && state.error.is_none()
     }
 
     /// Waits up to `timeout` until `done` holds for the handler.
@@ -697,6 +802,45 @@ mod tests {
         }
 
         fn failed(&mut self, _: &SpeechError) {}
+    }
+
+    #[cfg(feature = "gemini")]
+    #[test]
+    fn sealed_reader_cannot_dispatch_late_events() {
+        struct Count(usize);
+        impl Handler for Count {
+            fn on_message(&mut self, _: Incoming) -> Result<(), SpeechError> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn may_close(&self) -> bool {
+                false
+            }
+            fn failed(&mut self, _: &SpeechError) {
+                self.0 += 1;
+            }
+        }
+        let reader = Arc::new(Reader {
+            state: std::sync::Mutex::new(Reading {
+                handler: Count(0),
+                error: None,
+                ended: false,
+                dropped: false,
+            }),
+            changed: std::sync::Condvar::new(),
+        });
+        let pushed = Pushed {
+            runtime: CloudRuntime::owned(1).unwrap(),
+            backend: "test",
+            sink: None,
+            reader: reader.clone(),
+            task: None,
+        };
+        assert!(pushed.seal_if(|_| true).unwrap());
+        assert!(reader.handle(Ok(Incoming::Json(Value::Null))));
+        reader.end(SpeechError::backend("test", true, "late error"));
+        assert_eq!(pushed.with(|h| h.0), 0);
+        assert!(pushed.check().is_ok());
     }
 
     /// Dropping a connection whose peer stopped reading returns after

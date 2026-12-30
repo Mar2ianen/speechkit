@@ -56,7 +56,7 @@ pub(crate) fn request_body(model: &str, voice: &str, text: &str, sample_rate_hz:
 /// # Errors
 ///
 /// A non-retryable backend error if the body is not JSON, reports a
-/// failure, carries no audio, or carries audio that is not base64.
+/// failure, carries no decoded audio bytes, or carries audio that is not base64.
 pub(crate) fn parse_audio(body: &[u8]) -> Result<Vec<u8>, SpeechError> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| protocol("the response is not valid JSON"))?;
@@ -66,48 +66,41 @@ pub(crate) fn parse_audio(body: &[u8]) -> Result<Vec<u8>, SpeechError> {
     match value["status"].as_str() {
         None | Some("completed") => {}
         Some("failed") => return Err(protocol("the synthesis failed")),
-        Some(other) => {
-            let other: String = other
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .take(32)
-                .collect();
-            return Err(protocol(format!("the response status is {other}")));
-        }
+        Some(other) => return Err(protocol(super::super::interaction_status_message(other))),
     }
     let mut pcm = Vec::new();
-    let mut blocks = 0_usize;
     if let Some(steps) = value["steps"].as_array() {
         for step in steps {
-            collect_audio(&step["content"], &mut pcm, &mut blocks)?;
+            collect_audio(&step["content"], &mut pcm)?;
         }
     }
-    if blocks == 0 {
+    // Empty blocks are harmless alongside nonempty audio, but an entirely
+    // empty response is not a successful synthesis.
+    if pcm.is_empty() {
         return Err(protocol("the response has no audio"));
     }
     Ok(pcm)
 }
 
-fn collect_audio(value: &Value, pcm: &mut Vec<u8>, blocks: &mut usize) -> Result<(), SpeechError> {
+fn collect_audio(value: &Value, pcm: &mut Vec<u8>) -> Result<(), SpeechError> {
     match value {
         Value::Object(object) => {
             if object.get("type").and_then(Value::as_str) == Some("audio") {
-                let data = object["data"].as_str();
+                let data = object.get("data").and_then(Value::as_str);
                 let bytes = data
                     .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
                     .ok_or_else(|| protocol("the response audio is not base64"))?;
                 pcm.extend_from_slice(&bytes);
-                *blocks += 1;
                 return Ok(());
             }
             for nested in object.values() {
-                collect_audio(nested, pcm, blocks)?;
+                collect_audio(nested, pcm)?;
             }
             Ok(())
         }
         Value::Array(items) => {
             for item in items {
-                collect_audio(item, pcm, blocks)?;
+                collect_audio(item, pcm)?;
             }
             Ok(())
         }

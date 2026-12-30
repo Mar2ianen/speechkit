@@ -16,20 +16,15 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    SampleRate,
+    SampleRate, SpeechError,
     asr::{AsrEvent, KnownActivity, Partial, Segment, UtteranceId},
 };
 
-use super::protocol::Event;
+use super::protocol::{BACKEND, Event};
 
-/// Quiet after the last generation that settles a finishing session:
-/// segments of a backlog arrive back to back, so a generation-complete
-/// followed by this much silence means nothing more is coming.
-const GENERATION_QUIET: Duration = Duration::from_millis(250);
-/// Quiet with nothing in flight that settles a finishing session even
-/// without a generation-complete: the service sends nothing for
-/// silence, and nothing for speech it already finalized.
-const SILENCE_QUIET: Duration = Duration::from_secs(1);
+/// Default quiet interval after end-of-audio; a per-segment generation-complete
+/// does not establish that the last submitted audio has been processed.
+pub(crate) const FINISH_QUIET: Duration = Duration::from_secs(3);
 
 /// Turns server events into ordered backend events.
 #[derive(Debug)]
@@ -41,8 +36,11 @@ pub(crate) struct LiveState {
     finishing: bool,
     /// The session is done: the connection may close without error.
     closed: bool,
-    /// A generation completed after the end of the audio was sent.
-    generation_at_finish: bool,
+    /// Minimum quiet after end-of-audio, regardless of earlier generations.
+    finish_quiet: Duration,
+    /// A connection may be closed by the service after this much input inactivity.
+    idle_limit: Duration,
+    last_audio: Instant,
     /// When the end of the audio was sent, for the quiet intervals
     /// above: quiet before finishing does not count toward settling.
     finish_started: Instant,
@@ -70,6 +68,9 @@ pub(crate) struct LiveState {
     last_committed: Option<UtteranceId>,
     /// An utterance whose speech ended but whose segment may still come.
     ended_awaiting: Option<UtteranceId>,
+    /// A speech interval with no final yet may close empty after confirmed
+    /// generation completion (or when no hypothesis was ever received).
+    empty_eligible: bool,
     /// The service warned that this connection will close soon.
     go_away: bool,
 }
@@ -77,13 +78,15 @@ pub(crate) struct LiveState {
 impl LiveState {
     /// A session waiting for its setup to be confirmed, reporting
     /// service activity that may lag the audio sent by `lag`.
-    pub(crate) fn new(lag: Duration) -> Self {
+    pub(crate) fn new(lag: Duration, finish_quiet: Duration, idle_limit: Duration) -> Self {
         Self {
             lag,
             configured: false,
             finishing: false,
             closed: false,
-            generation_at_finish: false,
+            finish_quiet,
+            idle_limit,
+            last_audio: Instant::now(),
             finish_started: Instant::now(),
             last_event: Instant::now(),
             frames: 0,
@@ -97,6 +100,7 @@ impl LiveState {
             known: KnownActivity::default(),
             last_committed: None,
             ended_awaiting: None,
+            empty_eligible: false,
             go_away: false,
         }
     }
@@ -104,7 +108,7 @@ impl LiveState {
     /// The state for the next connection of the same stream, once this
     /// one settled: utterance IDs, activity, and times go on from here.
     pub(crate) fn continued(&self) -> Self {
-        let mut next = Self::new(self.lag);
+        let mut next = Self::new(self.lag, self.finish_quiet, self.idle_limit);
         next.offset = self.sent_time();
         next.next = self.next;
         next.last_end = self.last_end;
@@ -130,6 +134,26 @@ impl LiveState {
         self.closed
     }
 
+    /// Only known idle peer-close codes may be recovered, and never during
+    /// an active finish or with unresolved speech.
+    pub(crate) fn accepts_idle_close(&self, code: Option<u16>) -> bool {
+        self.configured
+            && !self.finishing
+            && self.idle_due(Instant::now())
+            && self.quiescent()
+            && matches!(code, Some(1000 | 1001 | 1008))
+    }
+
+    /// Rotate before the advertised idle limit, or resume a cleanly ended
+    /// idle connection. Unsettled speech is never classified as a clean close.
+    pub(crate) fn idle_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_audio) >= self.idle_limit / 10 * 9
+    }
+
+    fn quiescent(&self) -> bool {
+        self.utterance.is_none() && self.speaking.is_none() && self.ended_awaiting.is_none()
+    }
+
     /// Audio frames sent on this connection so far.
     pub(crate) fn frames(&self) -> u64 {
         self.frames
@@ -137,14 +161,16 @@ impl LiveState {
 
     /// Records audio sent, and returns what that says about activity.
     pub(crate) fn sent(&mut self, frames: usize) -> Vec<AsrEvent> {
-        self.frames += frames as u64;
+        self.frames = self.frames.saturating_add(frames as u64);
+        self.last_audio = Instant::now();
         let mut out = Vec::new();
         self.report_activity(&mut out);
         out
     }
 
     fn sent_time(&self) -> Duration {
-        self.offset + SampleRate::HZ_16000.duration_of(self.frames)
+        self.offset
+            .saturating_add(SampleRate::HZ_16000.duration_of(self.frames))
     }
 
     /// The end of the audio is being sent; finals may still arrive.
@@ -152,7 +178,11 @@ impl LiveState {
     /// silent before.
     pub(crate) fn begin_finish(&mut self) {
         self.finishing = true;
-        self.generation_at_finish = false;
+        self.finish_started = Instant::now();
+    }
+
+    /// End-of-audio has now actually been sent. Earlier quiet does not count.
+    pub(crate) fn end_sent(&mut self) {
         self.finish_started = Instant::now();
     }
 
@@ -161,20 +191,40 @@ impl LiveState {
         self.closed = true;
     }
 
-    /// Whether nothing more can arrive: no utterance or speech in
-    /// flight, and either a generation completed after the end of the
-    /// audio followed by a quiet interval, or a longer quiet interval
-    /// for a service that answers silence with nothing. A connection
-    /// nothing was sent on settles at once.
+    /// Heuristic completion for the service, which has no session-level final
+    /// acknowledgement and sends nothing for silence. Do not shorten the wait
+    /// after a segment completes; it says nothing about later audio.
     pub(crate) fn settled(&self, now: Instant) -> bool {
-        if !self.finishing || self.utterance.is_some() || self.speaking.is_some() {
+        let eligible_empty = self.empty_eligible
+            && self.utterance.is_some()
+            && self.utterance == self.ended_awaiting;
+        if !self.finishing || self.speaking.is_some() || (!self.quiescent() && !eligible_empty) {
             return false;
         }
         if self.frames == 0 {
             return true;
         }
-        let quiet = now.saturating_duration_since(self.last_event.max(self.finish_started));
-        (self.generation_at_finish && quiet >= GENERATION_QUIET) || quiet >= SILENCE_QUIET
+        now.saturating_duration_since(self.last_event.max(self.finish_started)) >= self.finish_quiet
+    }
+
+    /// Emit an ended interval with no confirmed transcript, only when its
+    /// completion is eligible and the caller has reached a boundary.
+    pub(crate) fn close_empty(&mut self) -> Option<AsrEvent> {
+        let utterance = self
+            .utterance
+            .filter(|id| self.empty_eligible && self.ended_awaiting == Some(*id))?;
+        self.utterance = None;
+        self.ended_awaiting = None;
+        self.empty_eligible = false;
+        self.last_committed = None;
+        let end = self.last_stop.max(self.current_start).max(self.last_end);
+        self.last_end = end;
+        Some(AsrEvent::Segment(Segment {
+            utterance,
+            text: String::new(),
+            start: self.current_start,
+            end,
+        }))
     }
 
     fn report_activity(&mut self, out: &mut Vec<AsrEvent>) {
@@ -208,7 +258,18 @@ impl LiveState {
     fn segment(&mut self, utterance: UtteranceId, text: String, start: Duration) -> AsrEvent {
         let end = self.sent_time().max(self.last_end).max(start);
         self.last_end = end;
-        self.last_committed = Some(utterance);
+        if self.ended_awaiting == Some(utterance) {
+            self.ended_awaiting = None;
+            self.empty_eligible = false;
+            self.last_committed = None;
+        } else if self.speaking.is_some() {
+            // Only a final observed within the current activity can be named
+            // by its later SpeechEnded event. A standalone final has no such
+            // observed relationship.
+            self.last_committed = Some(utterance);
+        } else {
+            self.last_committed = None;
+        }
         AsrEvent::Segment(Segment {
             utterance,
             text,
@@ -218,30 +279,55 @@ impl LiveState {
     }
 
     /// Applies one server event.
-    pub(crate) fn on_event(&mut self, event: Event) -> Vec<AsrEvent> {
+    pub(crate) fn try_on_event(&mut self, event: Event) -> Result<Vec<AsrEvent>, SpeechError> {
+        let previous_event = self.last_event;
         self.last_event = Instant::now();
         let mut out = Vec::new();
         match event {
             Event::SetupComplete => {
                 self.configured = true;
+                self.last_audio = Instant::now();
             }
             Event::GoAway => {
                 self.go_away = true;
             }
             Event::ActivityStarted(at) => {
-                let at = at + self.offset;
+                let Some(at) = at.checked_add(self.offset) else {
+                    return Ok(out);
+                };
                 if self.speaking.is_none() {
+                    // The protocol does not attach an utterance identity to
+                    // a transcript. Do not assign new speech to the unresolved
+                    // prior ID or guess which utterance an unlabelled final is for.
+                    if self.ended_awaiting.is_some() {
+                        if self.empty_eligible
+                            && self.last_event.saturating_duration_since(previous_event)
+                                >= self.finish_quiet
+                        {
+                            out.extend(self.close_empty());
+                        } else {
+                            return Err(SpeechError::backend(
+                                BACKEND,
+                                true,
+                                "the service began new speech before settling the previous utterance",
+                            ));
+                        }
+                    }
+                    self.last_committed = None;
                     self.speaking = Some(at);
                     out.push(AsrEvent::SpeechStarted { at });
                 }
             }
             Event::ActivityEnded(at) => {
-                let at = at + self.offset;
+                let Some(at) = at.checked_add(self.offset) else {
+                    return Ok(out);
+                };
                 if let Some(start) = self.speaking.take() {
                     self.last_stop = self.last_stop.max(at);
                     match (self.utterance, self.last_committed) {
                         (Some(utterance), _) => {
                             self.ended_awaiting = Some(utterance);
+                            self.empty_eligible = false;
                             out.push(AsrEvent::SpeechEnded { at, utterance });
                         }
                         (None, Some(utterance)) => {
@@ -249,31 +335,30 @@ impl LiveState {
                             out.push(AsrEvent::SpeechEnded { at, utterance });
                         }
                         (None, None) => {
-                            // Speech with no transcript: an empty segment.
+                            // A final can arrive after the end even without an
+                            // interim. Reserve the ID and do not emit empty yet.
                             let utterance = self.fresh();
+                            self.utterance = Some(utterance);
+                            self.current_start = start;
+                            self.ended_awaiting = Some(utterance);
+                            self.empty_eligible = true;
                             out.push(AsrEvent::SpeechEnded { at, utterance });
-                            self.last_end = at.max(self.last_end);
-                            out.push(AsrEvent::Segment(Segment {
-                                utterance,
-                                text: String::new(),
-                                start,
-                                end: at,
-                            }));
                         }
                     }
                 }
             }
             Event::Interim(text) => {
                 if !text.is_empty() {
+                    // A late hypothesis disproves the no-hypothesis/settled
+                    // generation observation; only a later final or generation
+                    // can resolve it. Never silently commit empty instead.
+                    self.empty_eligible = false;
                     let utterance = self.open();
                     out.push(AsrEvent::Partial(Partial { utterance, text }));
                 }
             }
             Event::Final(text) => match self.utterance.take() {
                 Some(utterance) => {
-                    if self.ended_awaiting == Some(utterance) {
-                        self.ended_awaiting = None;
-                    }
                     let start = self.current_start;
                     out.push(self.segment(utterance, text, start));
                 }
@@ -287,33 +372,28 @@ impl LiveState {
                 None => {}
             },
             Event::GenerationComplete => {
-                if self.finishing {
-                    self.generation_at_finish = true;
-                }
-                // Speech the service ended but sent no final transcript
-                // for still closes its utterance, empty: interim text
-                // is speculative and never promoted to a segment. This
-                // is the one place confirmed words can be missing: the
-                // service ended the speech and completed the
-                // generation, just without a transcript.
-                if let Some(utterance) = self.utterance.filter(|u| self.ended_awaiting == Some(*u))
-                {
-                    self.utterance = None;
-                    self.ended_awaiting = None;
-                    let start = self.current_start;
-                    out.push(self.segment(utterance, String::new(), start));
-                    self.last_committed = None;
+                // A generation complete is not a session ACK; a delayed final
+                // can still arrive. Defer empty until the next activity or
+                // the finishing quiet boundary.
+                if self.utterance.is_some() && self.utterance == self.ended_awaiting {
+                    self.empty_eligible = true;
                 }
             }
             // A turn-complete carries no transcript in transcription
             // mode (the service was not observed to send one); the
-            // per-segment generation-complete above is the completion
-            // signal settling waits for. Errors fail the connection
+            // per-segment generation-complete above is not a session
+            // completion signal. Errors fail the connection
             // in the handler, not here.
             Event::TurnComplete | Event::Error(_) => {}
         }
         self.report_activity(&mut out);
-        out
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    fn on_event(&mut self, event: Event) -> Vec<AsrEvent> {
+        self.try_on_event(event)
+            .expect("ordinary unambiguous fixture event")
     }
 }
 
@@ -322,7 +402,11 @@ mod tests {
     use super::*;
 
     fn state() -> LiveState {
-        LiveState::new(Duration::from_secs(1))
+        LiveState::new(
+            Duration::from_secs(1),
+            FINISH_QUIET,
+            Duration::from_secs(120),
+        )
     }
 
     fn texts(events: &[AsrEvent]) -> Vec<String> {
@@ -411,7 +495,8 @@ mod tests {
         let mut state = state();
         state.on_event(Event::ActivityStarted(Duration::from_millis(100)));
         let events = state.on_event(Event::ActivityEnded(Duration::from_millis(400)));
-        assert_eq!(texts(&events), ["end@400:0", "s0:@100..400"]);
+        assert_eq!(texts(&events), ["end@400:0"]);
+        assert_eq!(texts(&[state.close_empty().unwrap()]), ["s0:@100..400"]);
     }
 
     #[test]
@@ -423,10 +508,127 @@ mod tests {
         state.on_event(Event::ActivityEnded(Duration::from_millis(800)));
         // The interim text is speculative: without a final transcript
         // the segment is empty, never the interim words.
+        assert!(texts(&state.on_event(Event::GenerationComplete)).is_empty());
+        assert_eq!(texts(&[state.close_empty().unwrap()]), ["s0:@0..800"]);
+    }
+
+    #[test]
+    fn standalone_final_cannot_be_named_by_later_activity_end() {
+        let mut state = state();
+        state.sent(16_000);
         assert_eq!(
-            texts(&state.on_event(Event::GenerationComplete)),
-            ["s0:@0..1000"]
+            texts(&state.on_event(Event::Final("Standalone.".into()))),
+            ["s0:Standalone.@0..1000"]
         );
+        state.sent(16_000);
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityStarted(Duration::from_secs(1)))),
+            ["start@1000"]
+        );
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityEnded(Duration::from_millis(1800)))),
+            ["end@1800:1"]
+        );
+        assert_eq!(
+            texts(&state.on_event(Event::Final("Later.".into()))),
+            ["s1:Later.@1000..2000"]
+        );
+    }
+
+    #[test]
+    fn ended_before_final_never_names_that_utterance_again() {
+        let mut state = state();
+        state.sent(32_000);
+        state.on_event(Event::ActivityStarted(Duration::ZERO));
+        state.on_event(Event::Interim("first".into()));
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityEnded(Duration::from_millis(500)))),
+            ["end@500:0"]
+        );
+        assert_eq!(
+            texts(&state.on_event(Event::Final("First.".into()))),
+            ["s0:First.@0..2000"]
+        );
+        state.on_event(Event::ActivityStarted(Duration::from_millis(1000)));
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityEnded(Duration::from_millis(1500)))),
+            ["end@1500:1"]
+        );
+        assert_eq!(
+            texts(&state.on_event(Event::Final("Second.".into()))),
+            ["s1:Second.@1000..2000"]
+        );
+    }
+
+    #[test]
+    fn no_interim_or_earlier_generation_does_not_preempt_a_late_final() {
+        let mut state = state();
+        state.sent(16_000);
+        state.on_event(Event::ActivityStarted(Duration::ZERO));
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityEnded(Duration::from_millis(800)))),
+            ["end@800:0"]
+        );
+        assert!(texts(&state.on_event(Event::GenerationComplete)).is_empty());
+        assert_eq!(
+            texts(&state.on_event(Event::Final("Late.".into()))),
+            ["s0:Late.@0..1000"]
+        );
+        assert!(state.close_empty().is_none());
+    }
+
+    #[test]
+    fn overlapping_unresolved_speech_refuses_ambiguous_attribution() {
+        let mut state = state();
+        state.sent(32_000);
+        state.on_event(Event::ActivityStarted(Duration::ZERO));
+        state.on_event(Event::Interim("A".into()));
+        assert_eq!(
+            texts(&state.on_event(Event::ActivityEnded(Duration::from_millis(500)))),
+            ["end@500:0"]
+        );
+        let error = state
+            .try_on_event(Event::ActivityStarted(Duration::from_millis(1000)))
+            .unwrap_err();
+        assert!(error.retryable());
+        // B was not started or assigned A's ID; prior confirmed events remain.
+        assert!(state.speaking.is_none());
+        assert_eq!(state.ended_awaiting, Some(UtteranceId(0)));
+    }
+
+    #[test]
+    fn a_late_interim_after_ended_silence_requires_new_confirmation() {
+        let mut state = state();
+        state.sent(16_000);
+        state.on_event(Event::ActivityStarted(Duration::ZERO));
+        state.on_event(Event::ActivityEnded(Duration::from_millis(800)));
+        assert_eq!(
+            texts(&state.on_event(Event::Interim("late".into()))),
+            ["p0:late"]
+        );
+        state.begin_finish();
+        state.end_sent();
+        assert!(!state.settled(Instant::now() + FINISH_QUIET));
+        assert!(state.close_empty().is_none());
+        assert_eq!(
+            texts(&state.on_event(Event::Final("Late.".into()))),
+            ["s0:Late.@0..1000"]
+        );
+        assert!(state.settled(Instant::now() + FINISH_QUIET));
+    }
+
+    #[test]
+    fn finishing_quiet_starts_when_end_signal_is_sent() {
+        let mut state = state();
+        state.sent(16_000);
+        state.begin_finish();
+        state.finish_started = Instant::now()
+            .checked_sub(FINISH_QUIET)
+            .expect("short quiet interval fits the monotonic clock");
+        state.last_event = state.finish_started;
+        state.end_sent();
+        assert!(!state.settled(Instant::now()));
+        assert!(state.settled(Instant::now() + FINISH_QUIET));
     }
 
     #[test]
@@ -442,7 +644,8 @@ mod tests {
         }
         state.begin_finish();
         assert!(!state.settled(Instant::now()));
-        assert!(state.settled(Instant::now() + Duration::from_millis(1_100)));
+        assert!(!state.settled(Instant::now() + Duration::from_millis(1_100)));
+        assert!(state.settled(Instant::now() + FINISH_QUIET));
     }
 
     #[test]
@@ -462,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn finishing_settles_after_a_generation_and_quiet() {
+    fn a_generation_does_not_shorten_finishing_quiet() {
         let soon = Instant::now() + Duration::from_millis(600);
         let mut state = state();
         state.sent(16_000);
@@ -475,12 +678,13 @@ mod tests {
         state.on_event(Event::ActivityEnded(Duration::from_secs(1)));
         assert!(!state.settled(Instant::now()), "no quiet interval yet");
         state.on_event(Event::GenerationComplete);
-        assert!(state.settled(soon), "generation plus quiet settles");
+        assert!(!state.settled(soon), "one generation is not end-of-stream");
+        assert!(state.settled(Instant::now() + FINISH_QUIET));
     }
 
     #[test]
     fn finishing_settles_on_quiet_for_silence() {
-        let later = Instant::now() + Duration::from_secs(2);
+        let later = Instant::now() + Duration::from_secs(4);
         let mut state = state();
         state.sent(16_000);
         state.begin_finish();

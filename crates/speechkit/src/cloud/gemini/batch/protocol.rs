@@ -85,14 +85,7 @@ pub(crate) fn parse_text(body: &[u8]) -> Result<String, SpeechError> {
     match value["status"].as_str() {
         None | Some("completed") => {}
         Some("failed") => return Err(protocol("the transcription failed")),
-        Some(other) => {
-            let other: String = other
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .take(32)
-                .collect();
-            return Err(protocol(format!("the response status is {other}")));
-        }
+        Some(other) => return Err(protocol(super::super::interaction_status_message(other))),
     }
     if let Some(text) = value["output_text"].as_str() {
         return Ok(text.trim().to_owned());

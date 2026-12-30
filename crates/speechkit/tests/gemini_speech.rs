@@ -3,7 +3,13 @@
 #![cfg(feature = "gemini")]
 #![expect(clippy::unwrap_used, reason = "test helpers fail the calling test")]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use base64::Engine as _;
 use speechkit::cloud::{CloudRuntime, GeminiSpeech, GeminiSpeechConfig};
@@ -114,6 +120,37 @@ fn sends_the_request_and_decodes_the_audio() {
     assert!(audio.samples.iter().all(|s| s.is_finite()));
 }
 
+#[test]
+fn alnilam_is_a_documented_prebuilt_voice() {
+    let server = Server::start();
+    server.mount(
+        interactions()
+            .and(body_partial_json(serde_json::json!({
+                "generation_config": {"speech_config": [{"voice": "Alnilam"}]},
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(audio_body(0.2))),
+    );
+    let engine = engine(&server.url());
+    assert_eq!(engine.voices().len(), 30);
+    assert_eq!(engine.voices()[0].id, "Kore");
+    assert_eq!(
+        engine
+            .voices()
+            .iter()
+            .filter(|voice| voice.id == "Alnilam")
+            .count(),
+        1
+    );
+    let audio = engine
+        .synthesize(
+            "Hello.",
+            TtsOptions::default().with_voice("Alnilam"),
+            secs(30),
+        )
+        .unwrap();
+    assert!(!audio.samples.is_empty());
+}
+
 /// The error and its source, as one line.
 fn detail(error: &SpeechError) -> String {
     match std::error::Error::source(error) {
@@ -158,6 +195,145 @@ fn a_response_without_audio_fails_the_session() {
     let text = detail(&failure);
     assert!(text.contains("no audio"), "{text}");
     assert!(!failure.retryable());
+}
+
+#[test]
+fn empty_decoded_audio_fails_the_session() {
+    for body in [
+        r#"{"status":"completed","steps":[{"content":[{"type":"audio","data":""}]}]}"#,
+        r#"{"steps":[{"content":[{"type":"audio","data":""},{"type":"audio","data":""}]}]}"#,
+    ] {
+        let error = failure(200, body);
+        let text = detail(&error);
+        assert!(text.contains("no audio"), "{text}");
+        assert!(!error.retryable());
+    }
+}
+
+#[test]
+fn empty_audio_blocks_do_not_discard_nonempty_audio() {
+    let server = Server::start();
+    let expected = pcm(0.2);
+    let data = base64::engine::general_purpose::STANDARD.encode(&expected);
+    server.mount(
+        interactions().respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "completed",
+            "steps": [{"content": [
+                {"type": "audio", "data": ""},
+                {"type": "audio", "data": data},
+                {"type": "audio", "data": ""},
+            ]}],
+        }))),
+    );
+    let audio = engine(&server.url())
+        .synthesize("Hello.", TtsOptions::default(), secs(30))
+        .unwrap();
+    assert_eq!(audio.samples.len(), expected.len() / 2);
+}
+
+#[test]
+fn an_audio_block_without_data_fails_the_session_without_panicking() {
+    let error = failure(
+        200,
+        r#"{"status":"completed","steps":[{"content":[{"type":"audio"}]}]}"#,
+    );
+    let text = detail(&error);
+    assert!(text.contains("response audio is not base64"), "{text}");
+    assert!(!error.retryable());
+}
+
+/// Send five real HTTP body chunks through a loopback connection, with
+/// a gap shorter than the request timeout but a total longer than it.
+fn delayed_audio_response() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1beta", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let thread = thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            let result = listener.accept();
+            if result
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                assert!(Instant::now() < until, "the loopback request never arrived");
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            break result.expect("could not accept the loopback request").0;
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut content_length = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut request_body = vec![0; content_length.unwrap()];
+        reader.read_exact(&mut request_body).unwrap();
+        let mut stream = reader.into_inner();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let body = audio_body(0.2);
+        // 5 * 250ms = 1.25s, with wide individual-gap margin below 800ms.
+        for chunk in body.as_bytes().chunks(body.len().div_ceil(5)) {
+            thread::sleep(Duration::from_millis(250));
+            let size = format!("{:x}\r\n", chunk.len());
+            if stream.write_all(size.as_bytes()).is_err()
+                || stream.write_all(chunk).is_err()
+                || stream.write_all(b"\r\n").is_err()
+            {
+                // A correctly timed-out client may close while we send.
+                return;
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
+    });
+    (endpoint, thread)
+}
+
+#[test]
+fn timeout_bounds_the_complete_http_response_not_each_chunk() {
+    // The same delayed, valid response must succeed with a larger total
+    // budget; an ordinary network/format error cannot satisfy the test.
+    for (timeout, expected_success) in [
+        (Duration::from_secs(4), true),
+        (Duration::from_millis(800), false),
+    ] {
+        let (endpoint, server) = delayed_audio_response();
+        let config = GeminiSpeechConfig::new("tts-1", Arc::new(Secret::new("AIza-test")))
+            .with_endpoint(endpoint)
+            .with_timeout(timeout);
+        let backend = GeminiSpeech::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
+        let result = TtsEngine::new(backend).synthesize("Hello.", TtsOptions::default(), secs(10));
+        server.join().unwrap();
+        if expected_success {
+            assert_eq!(result.unwrap().samples.len(), pcm(0.2).len() / 2);
+        } else {
+            let failure = result.unwrap_err();
+            let text = detail(&failure.error);
+            assert!(failure.error.retryable(), "{text}");
+            assert!(text.contains("the request timed out"), "{text}");
+            assert_eq!(failure.duration, Duration::ZERO);
+        }
+    }
 }
 
 #[test]

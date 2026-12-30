@@ -10,7 +10,12 @@ use crate::{
 };
 
 use super::protocol::{self, BACKEND};
-use crate::cloud::{CloudRuntime, gemini::GEMINI_API, http::transport, pcm::Pcm16Decoder};
+use crate::cloud::{
+    CloudRuntime,
+    gemini::{GEMINI_API, api_key_headers},
+    http::transport,
+    pcm::Pcm16Decoder,
+};
 
 /// The prebuilt voices the Gemini TTS models document, `Kore` first as
 /// the default.
@@ -35,6 +40,7 @@ const GEMINI_VOICES: &[&str] = &[
     "Rasalgethi",
     "Laomedeia",
     "Achernar",
+    "Alnilam",
     "Schedar",
     "Gacrux",
     "Pulcherrima",
@@ -166,6 +172,7 @@ impl GeminiSpeech {
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .default_headers(api_key_headers(&config.api_key)?)
             .connect_timeout(config.timeout)
             .build()
             .map_err(|e| SpeechError::backend(BACKEND, false, e))?;
@@ -237,47 +244,46 @@ impl Stream {
             .client
             .post(inner.url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("x-goog-api-key", config.api_key.expose())
             .body(protocol::request_body(
                 &config.model,
                 &self.voice,
                 chunk,
                 config.sample_rate.hz(),
             ));
-        let mut response = tokio::time::timeout(config.timeout, request.send())
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|e| transport(BACKEND, &e))?;
-        let status = response.status();
-        let mut body = Vec::new();
-        while let Some(piece) = tokio::time::timeout(config.timeout, response.chunk())
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|e| transport(BACKEND, &e))?
-        {
-            if body.len().saturating_add(piece.len()) > MAX_RESPONSE_BYTES {
-                if status.is_success() {
-                    return Err(SpeechError::backend(
+        // The configured deadline covers the complete HTTP exchange,
+        // not an independent timeout for each response chunk.
+        let body = tokio::time::timeout(config.timeout, async {
+            let mut response = request.send().await.map_err(|e| transport(BACKEND, &e))?;
+            let status = response.status();
+            let mut body = Vec::new();
+            while let Some(piece) = response.chunk().await.map_err(|e| transport(BACKEND, &e))? {
+                if body.len().saturating_add(piece.len()) > MAX_RESPONSE_BYTES {
+                    if status.is_success() {
+                        return Err(SpeechError::backend(
+                            BACKEND,
+                            false,
+                            "the response exceeds the size limit",
+                        ));
+                    }
+                    return Err(crate::cloud::gemini::parse_error(
                         BACKEND,
-                        false,
-                        "the response exceeds the size limit",
+                        status.as_u16(),
+                        &body,
                     ));
                 }
+                body.extend_from_slice(&piece);
+            }
+            if !status.is_success() {
                 return Err(crate::cloud::gemini::parse_error(
                     BACKEND,
                     status.as_u16(),
                     &body,
                 ));
             }
-            body.extend_from_slice(&piece);
-        }
-        if !status.is_success() {
-            return Err(crate::cloud::gemini::parse_error(
-                BACKEND,
-                status.as_u16(),
-                &body,
-            ));
-        }
+            Ok(body)
+        })
+        .await
+        .map_err(|_| timed_out())??;
         let pcm = protocol::parse_audio(&body)?;
         let mut decoder = Pcm16Decoder::new(BACKEND);
         let samples = decoder.push(&pcm);

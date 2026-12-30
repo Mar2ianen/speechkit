@@ -17,15 +17,16 @@ Each item says how sure it is:
 
 ## Review findings
 
-### 1. `d02_behind_fails` is flaky (Confirmed; fixed 2026-11-11)
+### 1. `d02_behind_fails` is flaky (Confirmed; fixed 2026-11-11, third race fixed 2026-12-30)
 
 - [x] Make the overflow half of the test deterministic.
 - [x] Fix the stop race behind its last assertion.
 
-It was two races, not one:
+It was three races, not one:
 
 1. **Test side.** `FakeMicrophone::push_burst` pushed 10 s into the 2 s ring one sample at a time while the capture thread drained it every 20 ms. On a slow run nothing was lost and the check timed out. It now takes the ring's free space once (`Device::input_within`), so whatever is past it is always lost. Failed about 4 runs in 7 before.
 2. **Product side.** With that fixed, about 1 run in 60 still failed: a listening stopped just after `push` heard 4,625 of 4,800 samples. `Listening::stop` resolved to "the capture position when the capture thread next runs". If the stop landed between that thread draining the ring and appending, samples delivered *before* the stop were left out. That broke the documented promise, and it applies to real microphones too: a stop could drop up to a tick of audio. A stop now records `Device::delivered()`, the number of samples the callback has queued, which is exactly a timeline position. `Stop::Requested` is gone; a stop may be ahead of the timeline's end, and readers wait for the capture thread to catch up to it.
+3. **Test side.** After those two fixes it still failed 4 times in about 1,815 runs in Nightly on macOS, with `a reader can start after the loss: Capacity`. The capture thread can record a loss one tick before it moves the last samples queued ahead of it, and until then no reader can start (D-02). The test took 100 ms without movement as proof that they had been moved, which does not hold when the thread is held up for longer. It now waits for the exact position, the two seconds the buffer held. The window was there before the 2026-11-11 fix. Verified with the next tick delayed (40 of 40 runs failed before, 0 of 60 after) and with the process paused at random (37 of 5,000 before, 0 of 5,000 after). It never failed on its own on the development Mac, so Nightly has to confirm the fix: about 27 clean runs.
 
 Verified: the device suites passed 400 sequential runs (100 per binary) and 120 runs of `io_contract` at 8 in parallel, plus 80 loaded runs each of the other device binaries and the io unit tests. New unit tests cover the capped callback, a stop ahead of the moved audio, a stop past an ended timeline, and the delivered count.
 

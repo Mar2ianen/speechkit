@@ -73,24 +73,6 @@ fn moved(capture: &Capture, frames: usize) {
     );
 }
 
-/// Waits until the capture thread has stopped moving audio: its position
-/// has not changed for 100 ms.
-fn quiet(capture: &Capture) {
-    let mut last = capture.position();
-    let mut since = Instant::now();
-    assert!(
-        eventually(SETTLE, || {
-            let now = capture.position();
-            if now != last {
-                last = now;
-                since = Instant::now();
-            }
-            since.elapsed() >= Duration::from_millis(100)
-        }),
-        "the capture thread kept moving audio"
-    );
-}
-
 /// Delivers `samples` 100 ms at a time, each once the capture has moved
 /// the one before: faster than a device, but in steps like one, so a
 /// reader is only as far behind as its session makes it.
@@ -319,9 +301,10 @@ fn overflow_fails_readers() {
         .expect_err("the audio before the loss is not whole");
     assert!(matches!(error, SpeechError::Capacity), "{error:?}");
 
-    // Once the capture thread has moved what the buffer held, a reader
-    // that starts after the loss hears everything from there on.
-    quiet(&capture);
+    // Once the capture thread has moved the two seconds the buffer held, a
+    // reader that starts after the loss hears everything from there on. It
+    // can report the loss a tick before it moves them.
+    moved(&capture, ms(2_000));
     let (later, later_stats) = recorder();
     let fresh = capture
         .listen(&later, AsrOptions::default(), ListenOptions::default())

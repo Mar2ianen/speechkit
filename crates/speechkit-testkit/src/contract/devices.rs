@@ -309,9 +309,14 @@ fn overflow_fails_readers() {
     let fresh = capture
         .listen(&later, AsrOptions::default(), ListenOptions::default())
         .expect("a reader can start after the loss");
-    mic.push(&ramp(20_000, ms(300)));
+    // In steps, so that the reader is still running a few ticks after the
+    // loss: a fault that shows up only then must not go unnoticed.
+    deliver(&capture, &mic, &ramp(20_000, ms(300)));
     fresh.finish(SETTLE).expect("the later listening finishes");
     assert_eq!(later_stats.heard(), ramp(20_000, ms(300)));
+    // Capture time counts the audio delivered: 2 s before the loss and
+    // 300 ms after it. The lost audio adds nothing, at the loss or later.
+    assert_eq!(capture.position(), Duration::from_millis(2_300));
 }
 
 /// D-03: a heard wake word reserves the audio after it for 30 s of

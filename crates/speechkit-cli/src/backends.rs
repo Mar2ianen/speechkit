@@ -7,8 +7,9 @@ use std::{
 
 use serde::Deserialize;
 use speechkit::cloud::{
-    CloudRuntime, DashScopeAsr, DashScopeAsrConfig, OpenAiRealtime, OpenAiRealtimeConfig,
-    OpenAiTranscription, OpenAiTranscriptionConfig,
+    CloudRuntime, DashScopeAsr, DashScopeAsrConfig, GeminiLiveTranscribe,
+    GeminiLiveTranscribeConfig, GeminiTranscribe, GeminiTranscribeConfig, OpenAiRealtime,
+    OpenAiRealtimeConfig, OpenAiTranscription, OpenAiTranscriptionConfig,
 };
 use speechkit::sherpa::{Asr, AsrConfig, Inference, PunctuationConfig, SileroVadConfig};
 use speechkit::{Secret, SpeechError, asr::AsrEngine, tts::TtsEngine, vad::VadBackend};
@@ -40,7 +41,7 @@ pub trait BackendFactory {
 /// Workers of the runtime the cloud backends share.
 const CLOUD_THREADS: usize = 2;
 
-/// The real backends: sherpa-onnx, OpenAI, and DashScope.
+/// The real backends: sherpa-onnx, OpenAI, DashScope, and Gemini.
 ///
 /// The cloud backends one `Backends` builds share a runtime, started with
 /// the first of them, so a command that never uses the cloud starts none.
@@ -113,6 +114,34 @@ struct SocketFile {
     timeout_secs: Option<u64>,
 }
 
+/// `--config` for gemini and gemini-live.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiFile {
+    model: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    smart: Option<bool>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+impl GeminiFile {
+    fn check_live(&self) -> Result<(), SpeechError> {
+        if self.smart == Some(true) {
+            return Err(SpeechError::InvalidInput(
+                "gemini-live always transcribes verbatim; smart mode replaces the whole \
+                 transcript, which segments cannot report"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn config_file<T: for<'de> Deserialize<'de>>(
     config: Option<&Path>,
     backend: &str,
@@ -160,6 +189,43 @@ fn dashscope(backends: &Backends, args: &BackendArgs) -> Result<DashScopeAsr, Sp
         config = config.with_timeout(std::time::Duration::from_secs(seconds));
     }
     DashScopeAsr::new(config, backends.cloud()?)
+}
+
+fn gemini(backends: &Backends, args: &BackendArgs) -> Result<GeminiTranscribe, SpeechError> {
+    let file: GeminiFile = config_file(args.config.as_deref(), "gemini")?;
+    let mut config = GeminiTranscribeConfig::new(file.model, required_key()?);
+    if let Some(endpoint) = file.endpoint {
+        config = config.with_endpoint(endpoint);
+    }
+    if let Some(language) = file.language {
+        config = config.with_language(language);
+    }
+    if let Some(smart) = file.smart {
+        config = config.with_smart(smart);
+    }
+    if let Some(seconds) = file.timeout_secs {
+        config = config.with_timeout(std::time::Duration::from_secs(seconds));
+    }
+    GeminiTranscribe::new(config, backends.cloud()?)
+}
+
+fn gemini_live(
+    backends: &Backends,
+    args: &BackendArgs,
+) -> Result<GeminiLiveTranscribe, SpeechError> {
+    let file: GeminiFile = config_file(args.config.as_deref(), "gemini-live")?;
+    file.check_live()?;
+    let mut config = GeminiLiveTranscribeConfig::new(file.model, required_key()?);
+    if let Some(endpoint) = file.endpoint {
+        config = config.with_endpoint(endpoint);
+    }
+    if let Some(language) = file.language {
+        config = config.with_language(language);
+    }
+    if let Some(seconds) = file.timeout_secs {
+        config = config.with_timeout(std::time::Duration::from_secs(seconds));
+    }
+    GeminiLiveTranscribe::new(config, backends.cloud()?)
 }
 
 fn openai(backends: &Backends, args: &BackendArgs) -> Result<OpenAiTranscription, SpeechError> {
@@ -218,6 +284,11 @@ impl BackendFactory for Backends {
                 Some(file) => AsrEngine::new(VadBackend::new(openai(self, args)?, vad(file)?)?),
                 None => AsrEngine::new(openai(self, args)?),
             },
+            BackendKind::Gemini => match &args.vad {
+                Some(file) => AsrEngine::new(VadBackend::new(gemini(self, args)?, vad(file)?)?),
+                None => AsrEngine::new(gemini(self, args)?),
+            },
+            BackendKind::GeminiLive => AsrEngine::new(gemini_live(self, args)?),
         };
         match &args.punct {
             Some(dir) => Ok(built.with_post_processor(PunctuationConfig::new(dir).load()?)),
@@ -241,6 +312,41 @@ mod tests {
         backends.cloud().unwrap();
         assert!(backends.cloud.get().is_some());
         backends.cloud().unwrap();
+    }
+
+    #[test]
+    fn gemini_config_fields_and_live_smart_boundary() {
+        let defaults: GeminiFile = serde_json::from_str(r#"{"model":"synthetic"}"#).unwrap();
+        assert_eq!(defaults.model, "synthetic");
+        assert!(defaults.endpoint.is_none());
+        assert!(defaults.language.is_none());
+        assert!(defaults.smart.is_none());
+        assert!(defaults.timeout_secs.is_none());
+        assert!(defaults.check_live().is_ok());
+
+        let configured: GeminiFile = serde_json::from_str(
+            r#"{"model":"synthetic","endpoint":"https://example.invalid","language":"ru-RU","smart":true,"timeout_secs":90}"#,
+        ).unwrap();
+        assert_eq!(
+            configured.endpoint.as_deref(),
+            Some("https://example.invalid")
+        );
+        assert_eq!(configured.language.as_deref(), Some("ru-RU"));
+        assert_eq!(configured.smart, Some(true));
+        assert_eq!(configured.timeout_secs, Some(90));
+        assert!(
+            configured
+                .check_live()
+                .unwrap_err()
+                .to_string()
+                .contains("verbatim")
+        );
+        let explicit_false: GeminiFile =
+            serde_json::from_str(r#"{"model":"synthetic","smart":false}"#).unwrap();
+        assert!(explicit_false.check_live().is_ok());
+        assert!(
+            serde_json::from_str::<GeminiFile>(r#"{"model":"synthetic","unknown":1}"#).is_err()
+        );
     }
 
     #[test]

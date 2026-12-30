@@ -262,7 +262,13 @@ fn f32_to_pcm16(sample: f32) -> i16 {
 
 /// Encodes samples as little-endian 16-bit PCM bytes.
 #[cfg_attr(
-    not(any(test, feature = "server", feature = "openai", feature = "dashscope")),
+    not(any(
+        test,
+        feature = "server",
+        feature = "openai",
+        feature = "dashscope",
+        feature = "gemini"
+    )),
     expect(
         dead_code,
         reason = "only the server and the cloud backends send raw PCM"

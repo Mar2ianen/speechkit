@@ -24,6 +24,8 @@ sherpa-shared = ["sherpa", "sherpa-onnx/shared"]
 openai = ["websocket", "dep:reqwest", "dep:base64"]
 ## DashScope speech recognition and synthesis.
 dashscope = ["websocket", "dep:uuid"]
+## Gemini batch transcription, live transcription, and speech.
+gemini = ["websocket", "dep:reqwest", "dep:base64"]
 # Shared WebSocket transport for the cloud backends; not a public feature.
 websocket = ["dep:tokio", "tokio/rt-multi-thread", "tokio/time", "tokio/sync", "dep:serde_json", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots"]
 ## Microphones and speakers.
@@ -46,7 +48,7 @@ server = [
     "dep:http-body",
 ]
 ## Everything except `serde` and `sherpa-shared`.
-full = ["decode", "sherpa", "openai", "dashscope", "devices", "server"]
+full = ["decode", "sherpa", "openai", "dashscope", "gemini", "devices", "server"]
 
 [dependencies]
 thiserror.workspace = true

@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use speechkit::cloud::{DashScopeTts, DashScopeTtsConfig, OpenAiSpeech, OpenAiSpeechConfig};
+use speechkit::cloud::{
+    DashScopeTts, DashScopeTtsConfig, GeminiSpeech, GeminiSpeechConfig, OpenAiSpeech,
+    OpenAiSpeechConfig,
+};
 use speechkit::sherpa::{Inference, TtsConfig};
 use speechkit::{
     SampleRate, SpeechError,
@@ -35,6 +38,21 @@ struct OpenAiFile {
 struct DashScopeFile {
     model: String,
     voices: Vec<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// `--config` for gemini.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiFile {
+    model: String,
+    #[serde(default)]
+    voices: Option<Vec<String>>,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -80,6 +98,24 @@ fn dashscope(backends: &Backends, args: &TtsBackendArgs) -> Result<DashScopeTts,
     DashScopeTts::new(config, backends.cloud()?)
 }
 
+fn gemini(backends: &Backends, args: &TtsBackendArgs) -> Result<GeminiSpeech, SpeechError> {
+    let file: GeminiFile = config_file(args.config.as_deref(), "gemini")?;
+    let mut config = GeminiSpeechConfig::new(file.model, required_key()?);
+    if let Some(endpoint) = file.endpoint {
+        config = config.with_endpoint(endpoint);
+    }
+    if let Some(ids) = file.voices {
+        config = config.with_voices(voices(ids));
+    }
+    if let Some(hz) = file.sample_rate {
+        config = config.with_sample_rate(SampleRate::new(hz)?);
+    }
+    if let Some(seconds) = file.timeout_secs {
+        config = config.with_timeout(Duration::from_secs(seconds));
+    }
+    GeminiSpeech::new(config, backends.cloud()?)
+}
+
 /// Builds the synthesis engine `args` describe.
 pub(crate) fn build(backends: &Backends, args: &TtsBackendArgs) -> Result<TtsEngine, SpeechError> {
     Ok(match args.backend {
@@ -92,5 +128,6 @@ pub(crate) fn build(backends: &Backends, args: &TtsBackendArgs) -> Result<TtsEng
         }
         TtsBackendKind::Openai => TtsEngine::new(openai(backends, args)?),
         TtsBackendKind::Dashscope => TtsEngine::new(dashscope(backends, args)?),
+        TtsBackendKind::Gemini => TtsEngine::new(gemini(backends, args)?),
     })
 }

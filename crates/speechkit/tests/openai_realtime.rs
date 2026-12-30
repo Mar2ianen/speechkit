@@ -25,12 +25,18 @@ use speechkit_testkit::{
     contract::asr::{RATE, check_activity, options, run_asr_contract, tone},
     eventually, secs,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
 
 /// What the replay server does besides the happy path.
 #[derive(Clone, Copy)]
 enum Mode {
     Normal,
+    /// Rejects setup or closes after its acknowledgement.
+    CloseBeforeSetup(u16),
+    CloseAfterSetup(u16),
     /// Answers every append with an error event.
     Fail,
     /// Answers the first append with an item 300 ms later.
@@ -82,6 +88,10 @@ async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
         let mut replies = Vec::new();
         match request["type"].as_str().unwrap() {
             "session.update" => {
+                if let Mode::CloseBeforeSetup(code) = mode {
+                    let _ = ws.send(peer_close(code)).await;
+                    return;
+                }
                 vad = !request["session"]["audio"]["input"]["turn_detection"].is_null();
                 replies.push(json!({"type": "session.updated"}));
             }
@@ -89,6 +99,11 @@ async fn serve_session(stream: tokio::net::TcpStream, mode: Mode) {
                 match mode {
                     Mode::Fail => replies.push(json!({"type": "error", "error": {"code": "invalid_value", "message": "nope"}})),
                     Mode::Drop => return,
+                    Mode::CloseAfterSetup(code) => {
+                        let _ = ws.send(peer_close(code)).await;
+                        return;
+                    }
+                    Mode::CloseBeforeSetup(_) => unreachable!("setup rejection already closed"),
                     Mode::Late if items == 0 => {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         replies.extend(item(&mut items, "late"));
@@ -145,6 +160,13 @@ fn item(items: &mut u32, text: &str) -> Vec<Value> {
         json!({"type": "conversation.item.input_audio_transcription.delta", "item_id": id, "delta": text}),
         json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": id, "transcript": format!("{text}.")}),
     ]
+}
+
+fn peer_close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: "peer-private-marker".into(),
+    }))
 }
 
 struct Server {
@@ -572,4 +594,46 @@ fn realtime_commit_empty_error_code() {
         .unwrap();
     let result = session.finish(speechkit_testkit::secs(60));
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn peer_close_retryability_depends_on_acknowledged_setup() {
+    // All codes traverse the same actual reader, with the server waiting
+    // for the setup request or first audio before emitting its close.
+    for code in [1007, 1008, 1011] {
+        for after_setup in [false, true] {
+            let mode = if after_setup {
+                Mode::CloseAfterSetup(code)
+            } else {
+                Mode::CloseBeforeSetup(code)
+            };
+            let server = server(mode);
+            let backend =
+                OpenAiRealtime::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
+            let collected = Collected::default();
+            let error = if after_setup {
+                let mut stream = backend.open(&options(), collected.events()).unwrap();
+                // Once the first audio has been sent, await the actual reader
+                // failure rather than relying on a synchronous send race.
+                let _ = stream.accept(&tone(2_400));
+                assert!(eventually(Duration::from_secs(3), || collected
+                    .failure()
+                    .is_some()));
+                collected.failure().unwrap()
+            } else {
+                backend
+                    .open(&options(), collected.events())
+                    .err()
+                    .expect("setup rejected")
+            };
+            assert_eq!(
+                error.retryable(),
+                code == 1011 || (after_setup && code == 1008),
+                "close code {code}, acknowledged setup {after_setup}"
+            );
+            let detail = std::error::Error::source(&error).unwrap().to_string();
+            assert!(detail.contains(&format!("code {code}")), "{detail}");
+            assert!(!format!("{error:?} {detail}").contains("peer-private-marker"));
+        }
+    }
 }

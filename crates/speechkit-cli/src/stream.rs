@@ -8,7 +8,11 @@ use std::{
 
 use speechkit::asr::PushErrorKind;
 
-use crate::{BackendFactory, CliError, StreamArgs, args::deadline_after, output, transcribe};
+use crate::{
+    BackendFactory, CliError, StreamArgs,
+    args::{deadline_after, file_timeout},
+    output, transcribe,
+};
 
 /// How long to wait before retrying a chunk the queue refused.
 const RETRY: Duration = Duration::from_millis(5);
@@ -25,7 +29,11 @@ pub(crate) fn stream(
     }
     let audio = transcribe::load(&args.file)?;
     let engine = backends.asr(&args.backend)?;
-    let deadline = deadline_after(args.timeout);
+    let deadline = deadline_after(file_timeout(
+        args.timeout,
+        args.backend.backend,
+        audio.duration(),
+    ));
     let chunk = usize::try_from(
         audio
             .sample_rate
@@ -37,7 +45,7 @@ pub(crate) fn stream(
     let transcript = transcribe::with_progress(
         &engine,
         audio.sample_rate,
-        transcribe::options(&args.backend),
+        transcribe::options(&args.backend, engine.capabilities().accepts_hints),
         stderr,
         interactive,
         deadline,

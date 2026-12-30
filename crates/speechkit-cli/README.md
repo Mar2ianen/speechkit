@@ -38,6 +38,16 @@ Exit codes: 0 success, 2 usage error, 3 invalid input (a bad file, model, or opt
 
 `stream` (default `false`) asks for server-sent events, so partial results appear as the server sends them.
 
+For Gemini batch and Live ASR, set `SPEECHKIT_API_KEY` and provide a JSON config:
+
+```json
+{ "model": "your-transcription-model", "language": "ru-RU", "timeout_secs": 180 }
+```
+
+Use `--backend gemini` for batch, or `--backend gemini-live` with a Live transcription model. Both accept the required `model` and optional `endpoint` (API root for batch, WebSocket URL for Live), `language`, `timeout_secs` and `smart`. Batch `smart` defaults to false; Live always transcribes verbatim and rejects `smart: true`. `--language` overrides the configured language. For `transcribe`, `stream` and `mic`, `--hotwords` passes comma-separated Gemini vocabulary hints. Choose `--vad FILE` with batch to split longer recordings into utterances; Live already reports speech activity.
+
+For `transcribe` and `stream`, omitting `--timeout` allows 600 seconds plus the rounded-up audio duration for `gemini-live`, which paces file input at real time; other backends retain a 600-second default. An explicit `--timeout SECONDS` sets the whole session deadline instead. The cloud config's `timeout_secs` controls provider requests/waits separately.
+
 For synthesis, `--config` for `openai` needs the base URL and model. `voices` (OpenAI's own by default) and `sample_rate` (the PCM rate, for servers other than OpenAI) are optional:
 
 ```json
@@ -55,3 +65,11 @@ and for `dashscope` the model and its voices, the first being the default:
 ```json
 { "model": "cosyvoice-v2", "voices": ["longxiaochun_v2"] }
 ```
+
+For Gemini speech synthesis, use `speechkit speak --backend gemini --config gemini-tts.json --out speech.wav "Text"` with `SPEECHKIT_API_KEY` and a JSON config:
+
+```json
+{ "model": "your-speech-model", "voices": ["Kore"], "sample_rate": 24000 }
+```
+
+Only `model` is required. Optional `endpoint` is the API root, `voices` selects offered voices (prebuilt list with Kore first by default), `sample_rate` is the returned PCM rate (default 24000), and `timeout_secs` limits the whole provider request (default 30).

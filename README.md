@@ -2,7 +2,7 @@
 
 A Rust toolkit for speech recognition (ASR) and speech synthesis (TTS).
 
-- **Local and cloud backends.** sherpa-onnx for local recognition (streaming Zipformer; SenseVoice, Paraformer, Qwen3-ASR, and more behind silero VAD; hotwords and punctuation) and synthesis (VITS/Piper, Matcha, Kokoro). In the cloud, OpenAI-compatible transcription, OpenAI Realtime, and OpenAI speech, plus DashScope recognition and synthesis.
+- **Local and cloud backends.** sherpa-onnx for local recognition (streaming Zipformer; SenseVoice, Paraformer, Qwen3-ASR, and more behind silero VAD; hotwords and punctuation) and synthesis (VITS/Piper, Matcha, Kokoro). In the cloud, OpenAI-compatible transcription, OpenAI Realtime, and OpenAI speech, DashScope recognition and synthesis, and Gemini batch and live transcription and speech.
 - **A command and a server.** `speechkit transcribe`, `stream`, `mic`, `speak`, `voices`, and `devices`, and `speechkit serve`, an OpenAI-compatible HTTP API for transcription and speech.
 
 speechkit is not affiliated with Yandex SpeechKit.

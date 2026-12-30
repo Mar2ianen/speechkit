@@ -209,7 +209,10 @@ impl TaskStream {
         loop {
             if let Some(Incoming::Json(value)) = ws.recv_frame(ws.time_left(deadline)?)? {
                 match protocol::parse(&value, &task) {
-                    Event::Started => break,
+                    Event::Started => {
+                        ws.acknowledge_setup();
+                        break;
+                    }
                     Event::Failed(error) => return Err(error),
                     Event::Finished => {
                         return Err(SpeechError::backend(

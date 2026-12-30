@@ -14,14 +14,20 @@ use speechkit::{
 use speechkit_testkit::{
     asr::Collected,
     contract::asr::{RATE, check_activity, options, run_asr_contract, tone},
-    secs,
+    eventually, secs,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
 
 /// What the replay server does besides the happy path.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
+    /// Rejects setup or closes after its acknowledgement.
+    CloseBeforeSetup(u16),
+    CloseAfterSetup(u16),
     /// Fails the task at the first audio.
     Fail,
     /// Answers the first audio with a sentence 300 ms later.
@@ -51,6 +57,10 @@ async fn task(stream: tokio::net::TcpStream, mode: Mode) {
                     .clone_into(&mut task_id);
                 match request["header"]["action"].as_str().unwrap() {
                     "run-task" => {
+                        if let Mode::CloseBeforeSetup(code) = mode {
+                            let _ = ws.send(peer_close(code)).await;
+                            return;
+                        }
                         // An event for another task must be ignored.
                         replies.push(
                             json!({"header": {"event": "task-started", "task_id": "someone-else"}}),
@@ -79,6 +89,11 @@ async fn task(stream: tokio::net::TcpStream, mode: Mode) {
                 match mode {
                     Mode::Fail => replies.push(json!({"header": {"event": "task-failed", "task_id": task_id, "error_code": "InvalidParameter", "error_message": "bad audio"}})),
                     Mode::Drop => return,
+                    Mode::CloseAfterSetup(code) => {
+                        let _ = ws.send(peer_close(code)).await;
+                        return;
+                    }
+                    Mode::CloseBeforeSetup(_) => unreachable!("setup rejection already closed"),
                     Mode::Late if samples == 0 => {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         replies.push(sentence(&task_id, &mut sentences, "late", 0, 1_600));
@@ -123,6 +138,13 @@ fn sentence(task_id: &str, count: &mut u32, text: &str, begin: usize, end: usize
         "text": text, "sentence_end": true, "sentence_id": count,
         "begin_time": begin / 16, "end_time": end / 16,
     }}}})
+}
+
+fn peer_close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: "peer-private-marker".into(),
+    }))
 }
 
 struct Server {
@@ -306,4 +328,49 @@ fn dashscope_long_silence_survives() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(session.finish(secs(60)).is_ok());
+}
+
+#[test]
+fn peer_close_retryability_depends_on_acknowledged_setup() {
+    // All codes traverse the same actual reader, with the server waiting
+    // for the setup request or first audio before emitting its close.
+    for code in [1007, 1008, 1011] {
+        for after_setup in [false, true] {
+            let mode = if after_setup {
+                Mode::CloseAfterSetup(code)
+            } else {
+                Mode::CloseBeforeSetup(code)
+            };
+            let server = server(mode);
+            let config =
+                DashScopeAsrConfig::new("paraformer-realtime-v2", Arc::new(Secret::new("sk-test")))
+                    .with_endpoint(&server.url)
+                    .with_timeout(Duration::from_secs(2));
+            let backend = DashScopeAsr::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
+            let collected = Collected::default();
+            let error = if after_setup {
+                let mut stream = backend.open(&options(), collected.events()).unwrap();
+                // Once the first audio has been sent, await the actual reader
+                // failure rather than relying on a synchronous send race.
+                let _ = stream.accept(&tone(1_600));
+                assert!(eventually(Duration::from_secs(3), || collected
+                    .failure()
+                    .is_some()));
+                collected.failure().unwrap()
+            } else {
+                backend
+                    .open(&options(), collected.events())
+                    .err()
+                    .expect("setup rejected")
+            };
+            assert_eq!(
+                error.retryable(),
+                code == 1011 || (after_setup && code == 1008),
+                "close code {code}, acknowledged setup {after_setup}"
+            );
+            let detail = std::error::Error::source(&error).unwrap().to_string();
+            assert!(detail.contains(&format!("code {code}")), "{detail}");
+            assert!(!format!("{error:?} {detail}").contains("peer-private-marker"));
+        }
+    }
 }

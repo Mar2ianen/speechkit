@@ -174,19 +174,24 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// pause after nine tenths of that limit (forced after 59/60 of the limit),
 /// checked when audio is pushed: the old
 /// connection is wound down first, accepting confirmed finals until the
-/// configured quiet boundary (eligible ended speech can close empty; interim
-/// text is never promoted),
+/// configured quiet boundary (only an ended interval with no nonempty
+/// hypothesis may close implicitly empty; interim text needs an explicit final),
 /// and times and utterance IDs go on across connections. Before the observed
 /// 120-second idle limit, the next input rotates the connection. A clean idle
 /// close with no observed outstanding speech is resumed on next input.
 /// The protocol has no acknowledgement of all submitted audio, so unusually
 /// late unseen finals remain possible; a longer quiet interval trades latency
 /// for a wider observation window. Later activity can overlap a pending
-/// transcript. Wordless spans close empty at the next observed start; other
-/// ended utterances await their finals in observed order. The protocol does
-/// not identify the utterance of an unlabelled transcript, so this is a FIFO
-/// association, not evidence that the service guarantees transcript ordering.
-/// Ambiguous partials are suppressed until the preceding utterance settles.
+/// transcript. A missing interim is not evidence of wordlessness. If later
+/// speech begins while an earlier ended interval remains unresolved, a final
+/// cannot be attributed safely: the Live API does not guarantee input
+/// transcription ordering or supply interval IDs. Ambiguous partials are
+/// suppressed, and ambiguous final receipts or an unresolved overlap at
+/// finish produce a retryable backend error, without inventing segments.
+/// A uniquely eligible ended interval without a nonempty hypothesis may still
+/// close empty at finishing quiet. Generation or turn completion cannot
+/// certify a missing input final for an interval with interim words. An
+/// explicit empty final can settle a uniquely eligible interval.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
     config: Arc<GeminiLiveTranscribeConfig>,
@@ -421,7 +426,11 @@ impl LiveStream {
                 return Err(SpeechError::backend(
                     BACKEND,
                     true,
-                    "the server did not finalize the speech in time",
+                    if self.conn.with(|session| session.state.ambiguity_pending()) {
+                        "ambiguous overlapping speech: unresolved intervals"
+                    } else {
+                        "the server did not finalize the speech in time"
+                    },
                 ));
             };
             let _ = self

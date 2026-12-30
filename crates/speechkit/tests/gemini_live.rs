@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use speechkit::cloud::{CloudRuntime, GeminiLiveTranscribe, GeminiLiveTranscribeConfig};
 use speechkit::{
     Secret, SpeechError,
-    asr::{AsrBackend, AsrEngine, AsrEvent, AsrOptions, AsrUpdate},
+    asr::{AsrBackend, AsrEngine, AsrEvent, AsrFailure, AsrOptions, AsrUpdate, AsrUpdates},
 };
 use speechkit_testkit::{
     asr::Collected,
@@ -60,7 +60,12 @@ enum Mode {
     OverlappingSpeech,
     OverlappingSettles,
     WordlessThenSpeech,
+    ExplicitEmptyThenSpeech,
+    DelayedFinalWithoutInterim,
     LateInterimAfterEnd,
+    PriorFinalThenFailure {
+        overlap: bool,
+    },
     CloseCode(u16),
 }
 
@@ -207,7 +212,13 @@ async fn serve_session(
                 .unwrap()
                 .audio
                 .push((Instant::now(), decoded.len() / 2));
-            if matches!(mode, Mode::OverlappingSettles | Mode::WordlessThenSpeech) {
+            if matches!(
+                mode,
+                Mode::OverlappingSettles
+                    | Mode::WordlessThenSpeech
+                    | Mode::ExplicitEmptyThenSpeech
+                    | Mode::DelayedFinalWithoutInterim
+            ) {
                 let mut events = vec![activity("ACTIVITY_START", 0.0)];
                 if matches!(mode, Mode::OverlappingSettles) {
                     events.push(
@@ -215,11 +226,18 @@ async fn serve_session(
                     );
                 }
                 events.push(activity("ACTIVITY_END", 0.02));
+                if matches!(mode, Mode::ExplicitEmptyThenSpeech) {
+                    events.push(final_reply(""));
+                    events.push(json!({"serverContent":{"generationComplete":true}}));
+                }
                 events.push(activity("ACTIVITY_START", 0.03));
                 events
                     .push(json!({"serverContent":{"interimInputTranscription":{"text":"second"}}}));
                 events.push(activity("ACTIVITY_END", 0.08));
-                if matches!(mode, Mode::OverlappingSettles) {
+                if matches!(
+                    mode,
+                    Mode::OverlappingSettles | Mode::DelayedFinalWithoutInterim
+                ) {
                     events.push(final_reply("First."));
                     events.push(json!({"serverContent":{"generationComplete":true}}));
                 }
@@ -245,6 +263,36 @@ async fn serve_session(
                         json!({"serverContent":{"interimInputTranscription":{"text":"late"}}}),
                     );
                 }
+                if !send(&mut ws, events).await {
+                    return;
+                }
+                continue;
+            }
+            if let Mode::PriorFinalThenFailure { overlap } = mode {
+                let events = if frames == 1_600 {
+                    vec![
+                        activity("ACTIVITY_START", 0.0),
+                        final_reply("Confirmed."),
+                        activity("ACTIVITY_END", 0.02),
+                        json!({"serverContent":{"generationComplete":true}}),
+                    ]
+                } else if frames == 3_200 {
+                    vec![
+                        activity("ACTIVITY_START", 0.15),
+                        json!({"serverContent":{"interimInputTranscription":{"text":"unconfirmed"}}}),
+                        activity("ACTIVITY_END", 0.18),
+                        json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
+                    ]
+                } else if frames == 4_800 && overlap {
+                    vec![
+                        activity("ACTIVITY_START", 0.25),
+                        json!({"serverContent":{"interimInputTranscription":{"text":"competing"}}}),
+                        activity("ACTIVITY_END", 0.28),
+                        final_reply("Unattributable."),
+                    ]
+                } else {
+                    Vec::new()
+                };
                 if !send(&mut ws, events).await {
                     return;
                 }
@@ -820,42 +868,39 @@ fn idle_close_with_pending_speech_is_a_failure() {
 }
 
 #[test]
-fn overlapping_speech_and_wordless_cough_settle_in_input_order() {
-    for (mode, expected) in [
-        (
-            Mode::OverlappingSettles,
-            vec![(0, "First.".to_owned()), (1, "Second.".to_owned())],
-        ),
-        (
-            Mode::WordlessThenSpeech,
-            vec![(0, String::new()), (1, "Second.".to_owned())],
-        ),
-    ] {
-        let server = server(mode);
-        let backend = GeminiLiveTranscribe::new(
-            config(&server.url).with_finish_quiet(Duration::from_millis(100)),
-            CloudRuntime::owned(1).unwrap(),
-        )
-        .unwrap();
-        let events = events_of(&backend, &tone(1_600));
-        check_activity(&events);
-        assert_eq!(segments(&events), expected);
-        let ids = events
-            .iter()
-            .filter_map(|event| match event {
-                AsrEvent::Partial(p) => Some(p.utterance.0),
-                AsrEvent::Segment(s) => Some(s.utterance.0),
-                AsrEvent::SpeechEnded { utterance, .. } => Some(utterance.0),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(ids.windows(2).all(|p| p[0] <= p[1]), "{events:?}");
-    }
+fn explicit_empty_final_and_later_speech_settle_in_input_order() {
+    let mode = Mode::ExplicitEmptyThenSpeech;
+    let expected = vec![(0, String::new()), (1, "Second.".to_owned())];
+    let server = server(mode);
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url).with_finish_quiet(Duration::from_millis(100)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let events = events_of(&backend, &tone(1_600));
+    check_activity(&events);
+    assert_eq!(segments(&events), expected);
+    let ids = events
+        .iter()
+        .filter_map(|event| match event {
+            AsrEvent::Partial(p) => Some(p.utterance.0),
+            AsrEvent::Segment(s) => Some(s.utterance.0),
+            AsrEvent::SpeechEnded { utterance, .. } => Some(utterance.0),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(ids.windows(2).all(|p| p[0] <= p[1]), "{events:?}");
 }
 
 #[test]
 fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segments() {
-    for mode in [Mode::OverlappingSpeech, Mode::LateInterimAfterEnd] {
+    for mode in [
+        Mode::OverlappingSpeech,
+        Mode::LateInterimAfterEnd,
+        Mode::WordlessThenSpeech,
+        Mode::OverlappingSettles,
+        Mode::DelayedFinalWithoutInterim,
+    ] {
         let server = server(mode);
         let backend = GeminiLiveTranscribe::new(
             config(&server.url)
@@ -866,12 +911,162 @@ fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segmen
         .unwrap();
         let col = Collected::default();
         let mut stream = backend.open(&options(), col.events()).unwrap();
-        stream.accept(&tone(1_600)).unwrap();
-        let error = stream.finish().unwrap_err();
+        let error = match stream.accept(&tone(1_600)) {
+            Ok(()) => stream.finish().unwrap_err(),
+            Err(error) => error,
+        };
         assert!(error.retryable());
+        if !matches!(mode, Mode::LateInterimAfterEnd) {
+            assert!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .to_string()
+                    .contains("ambiguous")
+            );
+        }
         drop(stream);
         assert!(segments(&col.take()).is_empty());
     }
+}
+
+#[test]
+fn missing_final_preserves_confirmed_history_and_never_commits_unknown_turn() {
+    check_confirmed_history_before_failure(false);
+}
+
+#[test]
+fn ambiguous_overlap_preserves_confirmed_history_and_never_commits_unknown_turn() {
+    check_confirmed_history_before_failure(true);
+}
+
+fn check_confirmed_history_before_failure(overlap: bool) {
+    let server = server(Mode::PriorFinalThenFailure { overlap });
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_activity_lag(Duration::from_millis(100))
+            .with_timeout(Duration::from_secs(1))
+            .with_finish_quiet(Duration::from_millis(100)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(
+            speechkit::SampleRate::HZ_16000,
+            options().with_turn_end(Duration::from_millis(10)),
+            secs(10),
+        )
+        .unwrap();
+    let mut updates = session.updates();
+    session.push(tone(1_600), secs(10)).unwrap();
+    // Wait for the first final and its end before submitting later audio.
+    // The test must not depend on the replay reader racing the next send.
+    let mut observed = Vec::new();
+    wait_for_end(&mut updates, &mut observed, 0);
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|e| matches!(e, AsrUpdate::Segment(_)))
+            .count(),
+        1
+    );
+    session.push(tone(1_600), secs(10)).unwrap();
+    wait_for_end(&mut updates, &mut observed, 1);
+    // The overlap fixture can fail as soon as the final reaches the reader;
+    // either submission or finish may observe that same terminal error.
+    let pushed = session.push(tone(1_600), secs(10));
+    if !overlap {
+        pushed.unwrap();
+    }
+    let failure = session.finish(secs(10)).unwrap_err();
+    assert!(failure.error.retryable());
+    let reason = if overlap {
+        "ambiguous overlapping speech"
+    } else {
+        "did not finalize"
+    };
+    assert!(
+        std::error::Error::source(&failure.error)
+            .unwrap()
+            .to_string()
+            .contains(reason)
+    );
+    assert_eq!(failure.confirmed.segments.len(), 1);
+    let segment = &failure.confirmed.segments[0];
+    assert_eq!(segment.utterance.0, 0);
+    assert_eq!(segment.text, "Confirmed.");
+    assert_eq!(segment.start, Duration::ZERO);
+    assert_eq!(segment.end, Duration::from_millis(100));
+    loop {
+        let event = updates.recv(secs(10)).unwrap();
+        let closed = matches!(&event, AsrUpdate::Closed(_));
+        observed.push(event);
+        if closed {
+            break;
+        }
+    }
+    assert_confirmed_history(observed, &failure);
+}
+
+// Preserve every observed event and wait for the exact ID before feeding
+// more audio. A prematurely closed session is an assertion failure.
+fn wait_for_end(updates: &mut AsrUpdates, observed: &mut Vec<AsrUpdate>, id: u64) {
+    loop {
+        let event = updates.recv(secs(10)).unwrap();
+        assert!(
+            !matches!(&event, AsrUpdate::Closed(_)),
+            "session ended before the expected interval {id}"
+        );
+        let ended = matches!(&event, AsrUpdate::SpeechEnded { utterance, .. } if utterance.0 == id);
+        observed.push(event);
+        if ended {
+            return;
+        }
+    }
+}
+
+fn assert_confirmed_history(observed: Vec<AsrUpdate>, failure: &AsrFailure) {
+    let mut committed = Vec::new();
+    let mut turns = Vec::new();
+    let mut partials = Vec::new();
+    let mut starts = Vec::new();
+    let mut ends = Vec::new();
+    for event in observed {
+        match event {
+            AsrUpdate::Segment(s) => committed.push(s),
+            AsrUpdate::TurnEnded(turn) => turns.push(turn),
+            AsrUpdate::Partial(p) => partials.push(p),
+            AsrUpdate::SpeechStarted { at } => starts.push(at),
+            AsrUpdate::SpeechEnded { at, utterance } => ends.push((at, utterance.0)),
+            AsrUpdate::Closed(result) => {
+                assert_eq!(
+                    result.unwrap_err().confirmed.segments,
+                    failure.confirmed.segments
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(committed, failure.confirmed.segments);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].segments, committed);
+    assert_eq!(turns[0].start, Duration::ZERO);
+    assert_eq!(turns[0].end, Duration::from_millis(20));
+    assert_eq!(
+        partials
+            .iter()
+            .map(|p| (p.utterance.0, p.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "unconfirmed")]
+    );
+    assert_eq!(starts, [Duration::ZERO, Duration::from_millis(150)]);
+    assert_eq!(
+        ends,
+        [
+            (Duration::from_millis(20), 0),
+            (Duration::from_millis(180), 1)
+        ]
+    );
 }
 
 #[test]

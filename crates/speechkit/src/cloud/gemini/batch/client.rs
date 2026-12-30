@@ -24,10 +24,8 @@ use crate::cloud::{
 /// Bytes of a PCM16 WAV header.
 const WAV_HEADER: usize = 44;
 
-/// The largest request body sent, base64 and JSON overhead included:
-/// the WAV cap below base64-expands past it, so the encoded size is
-/// checked on the body built for the wire, before anything is sent.
-const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+/// The largest inline request body, including base64 and JSON: 20 MB.
+const MAX_REQUEST_BYTES: usize = 20_000_000;
 
 /// Settings for [`GeminiTranscribe`].
 #[derive(Debug, Clone)]
@@ -50,10 +48,8 @@ pub struct GeminiTranscribeConfig {
     /// The limit for one whole request, upload to last byte. Default:
     /// 180 s.
     pub timeout: Duration,
-    /// The largest WAV upload: 24 MiB of audio, sent inline. Longer
-    /// audio is rejected before anything is sent; wrap this backend in
-    /// a `VadBackend` to transcribe a long stream utterance by
-    /// utterance.
+    /// Preliminary WAV size bound: base64 encoding alone must fit the
+    /// request limit. The actual JSON body may require a smaller WAV.
     pub(crate) max_upload_bytes: usize,
     /// The largest response body: 8 MiB.
     pub(crate) max_response_bytes: usize,
@@ -69,7 +65,7 @@ impl GeminiTranscribeConfig {
             language: None,
             smart: false,
             timeout: Duration::from_secs(180),
-            max_upload_bytes: 24 * 1024 * 1024,
+            max_upload_bytes: MAX_REQUEST_BYTES / 4 * 3,
             max_response_bytes: 8 * 1024 * 1024,
         }
     }
@@ -125,7 +121,9 @@ struct Inner {
 /// Audio is sent inline as a 16 kHz PCM16 WAV with `store: false`, so
 /// no file is created on the service and the interaction object is not
 /// retained there either. A session's hints go out as the custom
-/// vocabulary.
+/// vocabulary. The entire encoded JSON request is limited to 20 MB
+/// (20,000,000 bytes), including audio, model and transcription options.
+/// Wrap this backend in a `VadBackend` for longer recordings.
 #[derive(Clone)]
 pub struct GeminiTranscribe {
     inner: Arc<Inner>,

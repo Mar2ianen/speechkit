@@ -158,8 +158,9 @@ fn oversized_upload_is_rejected_before_sending() {
     server.mount(interactions().respond_with(ResponseTemplate::new(200).set_body_string("{}")));
     let config = GeminiTranscribeConfig::new("m", key()).with_endpoint(server.url());
     let backend = backend(config);
-    // The upload limit is 24 MiB: 16-bit samples after a 44-byte header.
-    let too_long = vec![0.0; 12 * 1024 * 1024];
+    // Even without the JSON envelope, 15 MB of WAV reaches the
+    // 20 MB base64 limit. The 44-byte WAV header pushes this over.
+    let too_long = vec![0.0; 7_500_000];
     let error = backend.recognize(&too_long, &opts()).unwrap_err();
     assert!(matches!(error, SpeechError::InvalidInput(_)), "{error}");
     let engine = AsrEngine::new(backend);
@@ -219,12 +220,76 @@ fn an_encoded_body_over_the_limit_is_rejected_before_sending() {
     let server = Server::start();
     server.mount(interactions().respond_with(ResponseTemplate::new(200).set_body_string("{}")));
     let config = GeminiTranscribeConfig::new("m", key()).with_endpoint(server.url());
-    // Exactly at the 24 MiB WAV cap, so only the encoded-body check
-    // (base64 expands by a third, plus JSON overhead) can reject it.
-    let almost = vec![0.0; 12 * 1024 * 1024 - 22];
+    // Exactly at the preliminary WAV cap, so only the encoded-body
+    // check (20 MB of base64 plus JSON) can reject it.
+    let almost = vec![0.0; 7_500_000 - 22];
     let error = backend(config).recognize(&almost, &opts()).unwrap_err();
     assert!(matches!(error, SpeechError::InvalidInput(_)), "{error}");
     assert_eq!(server.requests(), 0);
+}
+
+#[test]
+fn the_whole_json_body_limit_includes_transcription_options() {
+    const LIMIT: usize = 20_000_000;
+    let server = Server::start();
+    server.mount(
+        interactions()
+            .and(header("content-length", "20000000"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(STEPS_BODY)),
+    );
+    let model = "m\"\\é";
+    let hint = "word\"\\é";
+    let envelope = serde_json::json!({
+        "model": model,
+        "store": false,
+        "input": [{"type": "audio", "data": "", "mime_type": "audio/wav"}],
+        "generation_config": {"transcription_config": {
+            "language_codes": ["en"],
+            "custom_vocabulary": [hint],
+            "mode": "smart",
+        }},
+    });
+    let overhead = envelope.to_string().len();
+    // Independently account for the 44-byte PCM16 header and padded
+    // base64. Add a few ASCII bytes to the hint to reach the exact limit.
+    let samples = ((LIMIT - overhead) / 4 * 3 - 44) / 2;
+    let encoded = (44 + 2 * samples).div_ceil(3) * 4;
+    let at_limit = format!("{hint}{}", "x".repeat(LIMIT - overhead - encoded));
+    let over_limit = format!("{at_limit}x");
+    let config = GeminiTranscribeConfig::new(model, key())
+        .with_endpoint(server.url())
+        .with_language("en")
+        .with_smart(true);
+    let backend = backend(config);
+    let audio = vec![0.0; samples];
+    let result = backend.recognize(&audio, &opts().with_hints([at_limit.as_str()]));
+    assert_eq!(result.unwrap(), "hello world");
+    assert_eq!(server.requests(), 1);
+    let error = backend
+        .recognize(&audio, &opts().with_hints([over_limit.as_str()]))
+        .unwrap_err();
+    assert!(matches!(error, SpeechError::InvalidInput(_)), "{error}");
+    assert_eq!(server.requests(), 1, "over-limit request must not be sent");
+}
+
+#[test]
+fn a_primary_language_code_is_forwarded_without_a_region() {
+    let server = Server::start();
+    server.mount(
+        interactions()
+            .and(body_partial_json(serde_json::json!({
+                "generation_config": {"transcription_config": {"language_codes": ["en"]}}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_string(STEPS_BODY)),
+    );
+    let config = GeminiTranscribeConfig::new("m", key())
+        .with_endpoint(server.url())
+        .with_language("ru-RU");
+    let text = backend(config)
+        .recognize(&tone(160), &opts().with_language("en"))
+        .unwrap();
+    assert_eq!(text, "hello world");
+    assert_eq!(server.requests(), 1);
 }
 
 #[test]
@@ -284,12 +349,12 @@ fn contract_suite_offline() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and network"]
 fn live_gemini_batch() {
-    let Some(key) = std::env::var("GEMINI_API_KEY")
+    // These tests are ignored by default. Explicit selection must never
+    // report success without exercising the service.
+    let key = std::env::var("GEMINI_API_KEY")
         .ok()
-        .filter(|k| !k.is_empty())
-    else {
-        return;
-    };
+        .filter(|k| !k.trim().is_empty())
+        .expect("explicit Gemini live test requires GEMINI_API_KEY");
     let config = GeminiTranscribeConfig::new("gemini-transcribe-1", Arc::new(Secret::new(key)));
     let result = backend(config).recognize(&tone(32_000), &opts());
     assert!(result.is_ok(), "{result:?}");

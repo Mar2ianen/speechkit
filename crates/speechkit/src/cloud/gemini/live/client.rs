@@ -25,6 +25,9 @@ const CONNECTION_LIMIT: Duration = Duration::from_secs(10 * 60);
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 /// Bound audio messages and pace even callers feeding files in large chunks.
 const AUDIO_CHUNK_FRAMES: usize = 1_600;
+/// Bound recovery of live audio delayed by reconnect; send at no more
+/// than 1.25x real time, never an unpaced catch-up burst.
+const MAX_CATCH_UP: Duration = Duration::from_secs(30);
 
 /// Settings for [`GeminiLiveTranscribe`].
 #[derive(Clone)]
@@ -158,14 +161,18 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// maximum lag, [`with_activity_lag`](GeminiLiveTranscribeConfig::with_activity_lag));
 /// it sends no word timestamps, so a segment ends at the audio sent
 /// when its final arrived. The service paces its processing by the
-/// audio's arrival. The backend bounds audio chunks and paces faster
-/// callers at realtime speed, including file input. Finishing waits for a
+/// audio's arrival. The backend bounds audio chunks and normally paces
+/// callers at realtime speed, including file input. After a reconnect it
+/// recovers bounded delay at up to 1.25x speed. The service's tolerance
+/// for that catch-up rate has not been verified against a real endpoint.
+/// Finishing waits for a
 /// configurable quiet interval, because generation completion is per segment
 /// and the service provides no session-wide acknowledgement.
 ///
 /// The service keeps a connection for ten minutes. A stream reconnects
-/// when the service warns it will close the connection, or at nine
-/// tenths of that limit, checked when audio is pushed: the old
+/// when the service warns it will close the connection, or at the first
+/// pause after nine tenths of that limit (forced after 59/60 of the limit),
+/// checked when audio is pushed: the old
 /// connection is wound down first, accepting confirmed finals until the
 /// configured quiet boundary (eligible ended speech can close empty; interim
 /// text is never promoted),
@@ -174,9 +181,12 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// close with no observed outstanding speech is resumed on next input.
 /// The protocol has no acknowledgement of all submitted audio, so unusually
 /// late unseen finals remain possible; a longer quiet interval trades latency
-/// for a wider observation window. A new activity before an earlier observed
-/// utterance settles is reported as a retryable failure rather than attributing
-/// unlabelled transcripts to the wrong utterance.
+/// for a wider observation window. Later activity can overlap a pending
+/// transcript. Wordless spans close empty at the next observed start; other
+/// ended utterances await their finals in observed order. The protocol does
+/// not identify the utterance of an unlabelled transcript, so this is a FIFO
+/// association, not evidence that the service guarantees transcript ordering.
+/// Ambiguous partials are suppressed until the preceding utterance settles.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
     config: Arc<GeminiLiveTranscribeConfig>,
@@ -272,6 +282,7 @@ impl AsrBackend for GeminiLiveTranscribe {
             conn,
             connected: Instant::now(),
             next_audio_at: Instant::now(),
+            catch_up: Duration::ZERO,
             runtime: self.runtime.clone(),
             config: self.config.clone(),
             language,
@@ -350,6 +361,10 @@ impl Handler for Session {
         self.state.may_close()
     }
 
+    fn setup_complete(&self) -> bool {
+        self.state.configured()
+    }
+
     fn accepts_end(&self, end: &SocketEnd) -> bool {
         self.state.may_close() || self.state.accepts_idle_close(end.close_code)
     }
@@ -363,8 +378,10 @@ struct LiveStream {
     conn: Pushed<Session>,
     /// When `conn` opened.
     connected: Instant,
-    /// End of the last submitted audio block at realtime pace.
+    /// Earliest time to submit the next block.
     next_audio_at: Instant,
+    /// Bounded audio delay from completed reconnects, repaid gradually.
+    catch_up: Duration,
     runtime: CloudRuntime,
     config: Arc<GeminiLiveTranscribeConfig>,
     language: Option<String>,
@@ -372,15 +389,16 @@ struct LiveStream {
 }
 
 impl LiveStream {
-    /// Whether the connection should be replaced: the service warned,
-    /// or nine tenths of its limit have passed.
+    /// Whether to rotate at a pause, or force rotation near the time limit.
     fn due(&self) -> bool {
         let limit = self.config.connection_limit;
-        self.connected.elapsed() >= limit / 10 * 9
-            || self.conn.ended_cleanly()
-            || self
-                .conn
-                .with(|session| session.state.go_away() || session.state.idle_due(Instant::now()))
+        let age = self.connected.elapsed();
+        self.conn.ended_cleanly()
+            || self.conn.with(|session| {
+                session.state.go_away()
+                    || session.state.idle_due(Instant::now())
+                    || rotation_due(age, limit, session.state.speaking())
+            })
     }
 
     /// Atomically settle and seal while no reader event can interleave.
@@ -391,9 +409,9 @@ impl LiveStream {
                 if !session.state.settled(Instant::now()) {
                     return false;
                 }
-                if let Some(empty) = session.state.close_empty() {
-                    session.events.send_all(vec![empty]);
-                }
+                session
+                    .events
+                    .send_all(session.state.close_eligible_empty());
                 session.state.close();
                 true
             })? {
@@ -458,6 +476,7 @@ impl LiveStream {
     /// where this one ends.
     fn reconnect(&mut self) -> Result<(), SpeechError> {
         tracing::debug!("reconnecting before the Live session limit");
+        let started = Instant::now();
         self.wind_down()?;
         let (state, events) = self
             .conn
@@ -471,8 +490,40 @@ impl LiveStream {
             session,
         )?;
         self.connected = Instant::now();
+        self.catch_up = self
+            .catch_up
+            .saturating_add(started.elapsed())
+            .min(MAX_CATCH_UP);
         Ok(())
     }
+}
+
+fn rotation_due(age: Duration, limit: Duration, speaking: bool) -> bool {
+    age >= limit.saturating_sub(limit / 60)
+        || (age >= limit.saturating_sub(limit / 10) && !speaking)
+}
+
+fn next_audio_deadline(
+    previous: Instant,
+    now: Instant,
+    duration: Duration,
+    catch_up: &mut Duration,
+) -> Instant {
+    use crate::speech::deadline::instant_after;
+    let max_saving = duration / 5;
+    let saving = (*catch_up).min(max_saving);
+    *catch_up = catch_up.saturating_sub(saving);
+    // During catch-up, rebase to actual time to avoid accumulating an
+    // immediate-send debt. Otherwise keep a cumulative realtime clock,
+    // rebasing after an idle gap. Even scheduling jitter never permits a
+    // spacing shorter than 4/5 of the submitted audio duration.
+    let start = if !saving.is_zero() || now.saturating_duration_since(previous) > duration {
+        now.max(previous)
+    } else {
+        previous
+    };
+    instant_after(start, duration.saturating_sub(saving))
+        .max(instant_after(now, duration.saturating_sub(max_saving)))
 }
 
 impl AsrStream for LiveStream {
@@ -489,13 +540,7 @@ impl AsrStream for LiveStream {
             }
             let duration = SampleRate::HZ_16000.duration_of(chunk.len() as u64);
             let now = Instant::now();
-            // Keep cumulative audio time rather than adding every send's
-            // overhead. After a stall, reset instead of sending a catch-up burst.
-            let start = if now.saturating_duration_since(self.next_audio_at) > duration {
-                now
-            } else {
-                self.next_audio_at
-            };
+            let next = next_audio_deadline(self.next_audio_at, now, duration, &mut self.catch_up);
             self.conn.send_json_then(
                 &protocol::audio_message(chunk),
                 self.config.timeout,
@@ -504,7 +549,13 @@ impl AsrStream for LiveStream {
                     session.events.send_all(events);
                 },
             )?;
-            self.next_audio_at = crate::speech::deadline::instant_after(start, duration);
+            // The transport send itself may block. Do not follow a late
+            // send with an immediate burst; preserve the minimum spacing
+            // measured from completion as well as cumulative audio time.
+            self.next_audio_at = next.max(crate::speech::deadline::instant_after(
+                Instant::now(),
+                duration.saturating_sub(duration / 5),
+            ));
         }
         Ok(())
     }
@@ -517,6 +568,52 @@ impl AsrStream for LiveStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_waits_for_pause_until_the_hard_limit() {
+        let limit = Duration::from_secs(600);
+        for (age, speaking, expected) in [
+            (539, false, false),
+            (540, false, true),
+            (540, true, false),
+            (589, true, false),
+            (590, true, true),
+            (600, false, true),
+        ] {
+            assert_eq!(
+                rotation_due(Duration::from_secs(age), limit, speaking),
+                expected,
+                "age={age} speaking={speaking}"
+            );
+        }
+    }
+
+    #[test]
+    fn catch_up_reduces_reconnect_delay_without_unpaced_bursts() {
+        let origin = Instant::now();
+        let block = Duration::from_millis(100);
+        let mut debt = Duration::from_secs(3);
+        let mut at = origin;
+        for _ in 0..150 {
+            let next = next_audio_deadline(at, at, block, &mut debt);
+            assert_eq!(next.duration_since(at), Duration::from_millis(80));
+            at = next;
+        }
+        assert!(debt.is_zero());
+        assert_eq!(at.duration_since(origin), Duration::from_secs(12));
+        assert_eq!(
+            next_audio_deadline(at, at, block, &mut debt).duration_since(at),
+            block
+        );
+        let late = at + Duration::from_millis(90);
+        let next = next_audio_deadline(at, late, block, &mut debt);
+        assert!(next.duration_since(late) >= Duration::from_millis(80));
+        let idle = at + Duration::from_secs(60);
+        assert_eq!(
+            next_audio_deadline(at, idle, block, &mut debt).duration_since(idle),
+            block
+        );
+    }
 
     #[test]
     fn endpoint_credentials_are_rejected_without_echoing_them() {

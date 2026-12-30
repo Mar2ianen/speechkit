@@ -25,7 +25,10 @@ pub(crate) fn mic(
         None => Microphone::open_default()?,
     };
     let engine = backends.asr(&args.backend)?;
-    let listening = Arc::new(microphone.listen(&engine, transcribe::options(&args.backend))?);
+    let listening = Arc::new(microphone.listen(
+        &engine,
+        transcribe::options(&args.backend, engine.capabilities().accepts_hints),
+    )?);
     let updates = listening.updates();
     let _ = writeln!(stderr, "listening; press Enter or Ctrl+C to stop");
     // Detached, so a listening that ends on its own does not wait for

@@ -6,12 +6,13 @@ use std::{
     net::TcpStream,
     path::PathBuf,
     process::ExitCode,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use speechkit::{
     AudioBuffer, SampleRate, SpeechError,
-    asr::{AsrEngine, AsrLimits},
+    asr::{AsrBackend, AsrCapabilities, AsrEngine, AsrEvents, AsrLimits, AsrOptions, AsrStream},
     audio::encode_wav,
 };
 use speechkit_cli::{BackendArgs, BackendFactory, ServeArgs, run, serve};
@@ -27,6 +28,38 @@ struct Fake(FakeAsr);
 impl BackendFactory for Fake {
     fn asr(&self, _: &BackendArgs) -> Result<AsrEngine, SpeechError> {
         Ok(AsrEngine::new(self.0.clone()))
+    }
+}
+
+/// Records the actual options crossing the session open boundary.
+#[derive(Clone)]
+struct HintProbe {
+    fake: FakeAsr,
+    observed: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl BackendFactory for HintProbe {
+    fn asr(&self, _: &BackendArgs) -> Result<AsrEngine, SpeechError> {
+        Ok(AsrEngine::new(self.clone()))
+    }
+}
+
+impl AsrBackend for HintProbe {
+    fn name(&self) -> &str {
+        self.fake.name()
+    }
+
+    fn capabilities(&self) -> &AsrCapabilities {
+        self.fake.capabilities()
+    }
+
+    fn open(
+        &self,
+        options: &AsrOptions,
+        events: AsrEvents,
+    ) -> Result<Box<dyn AsrStream>, SpeechError> {
+        self.observed.lock().unwrap().push(options.hints.clone());
+        self.fake.open(options, events)
     }
 }
 
@@ -81,6 +114,43 @@ fn transcribe_writes_only_the_transcript_to_stdout() {
     assert_eq!(stdout, "hello world\n");
     assert!(stderr.contains("] hello"), "{stderr}");
     assert!(stderr.contains("] world"), "{stderr}");
+}
+
+#[test]
+fn file_commands_pass_gemini_hotwords_to_the_actual_session() {
+    let (_dir, file) = wav_file(1);
+    for command in ["transcribe", "stream"] {
+        for (backend, accepts, expected) in [
+            ("gemini", true, vec!["speechkit", "имя"]),
+            ("gemini-live", true, vec!["speechkit", "имя"]),
+            ("gemini-live", false, vec![]),
+            ("sherpa-streaming", true, vec![]),
+        ] {
+            let fake = FakeAsr::hello_world();
+            let mut caps = fake.capabilities().clone();
+            caps.accepts_hints = accepts;
+            let probe = HintProbe {
+                fake: fake.with_capabilities(caps),
+                observed: Arc::default(),
+            };
+            let (code, stdout, stderr) = call(
+                &[
+                    command,
+                    file.to_str().unwrap(),
+                    "--backend",
+                    backend,
+                    "--hotwords",
+                    "speechkit,имя",
+                ],
+                &probe,
+            );
+            assert_eq!(code, ExitCode::SUCCESS, "{backend}: {stderr}");
+            assert_eq!(stdout, "hello world\n");
+            let observed = probe.observed.lock().unwrap();
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0], expected);
+        }
+    }
 }
 
 /// `--timeout` is a number of seconds, and the largest one means no limit:

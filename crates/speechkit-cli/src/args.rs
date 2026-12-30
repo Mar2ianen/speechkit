@@ -65,6 +65,22 @@ fn device_name(name: &str) -> Result<String, String> {
     }
 }
 
+/// Whole-session file timeout. Gemini Live paces audio in real time, so
+/// reserve its playback duration in addition to the usual processing budget.
+/// Explicit values, including zero and the largest value, always win.
+pub(crate) fn file_timeout(explicit: Option<u64>, backend: BackendKind, audio: Duration) -> u64 {
+    explicit.unwrap_or_else(|| {
+        let playback = if backend == BackendKind::GeminiLive {
+            audio
+                .as_secs()
+                .saturating_add(u64::from(audio.subsec_nanos() != 0))
+        } else {
+            0
+        };
+        600_u64.saturating_add(playback)
+    })
+}
+
 /// A recognition backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BackendKind {
@@ -100,14 +116,14 @@ pub struct BackendArgs {
     /// The model family, for flat layouts: sense-voice, paraformer, firered-ctc, ...
     #[arg(long)]
     pub family: Option<String>,
-    /// The silero VAD model file (sherpa-offline; optional for openai-http).
+    /// The silero VAD model file (sherpa-offline; optional for openai-http and gemini).
     #[arg(long)]
     pub vad: Option<PathBuf>,
     /// A punctuation model directory.
     #[arg(long)]
     pub punct: Option<PathBuf>,
     /// Phrases to favor, comma-separated: decoding bias for transducers,
-    /// prompt hints for qwen3-asr and funasr-nano.
+    /// prompt hints for qwen3-asr, funasr-nano, gemini, and gemini-live.
     #[arg(long, value_delimiter = ',')]
     pub hotwords: Vec<String>,
     /// Inference threads (sherpa backends).
@@ -225,9 +241,9 @@ pub struct TranscribeArgs {
     /// The output format.
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
-    /// Give up after this many seconds.
-    #[arg(long, default_value_t = 600)]
-    pub timeout: u64,
+    /// Whole-session timeout in seconds (default: 600, plus audio duration for Gemini Live).
+    #[arg(long)]
+    pub timeout: Option<u64>,
 }
 
 /// `speechkit stream`.
@@ -244,9 +260,9 @@ pub struct StreamArgs {
     /// The output format.
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
-    /// Give up after this many seconds.
-    #[arg(long, default_value_t = 600)]
-    pub timeout: u64,
+    /// Whole-session timeout in seconds (default: 600, plus audio duration for Gemini Live).
+    #[arg(long)]
+    pub timeout: Option<u64>,
 }
 
 /// `speechkit serve`.
@@ -328,6 +344,69 @@ pub struct MicArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_timeout_reserves_paced_audio_only_for_gemini_live() {
+        let long = Duration::from_secs(3_600);
+        assert_eq!(file_timeout(None, BackendKind::GeminiLive, long), 4_200);
+        assert_eq!(
+            file_timeout(
+                None,
+                BackendKind::GeminiLive,
+                long + Duration::from_nanos(1)
+            ),
+            4_201
+        );
+        assert_eq!(
+            file_timeout(None, BackendKind::GeminiLive, Duration::ZERO),
+            600
+        );
+        assert_eq!(
+            file_timeout(None, BackendKind::GeminiLive, Duration::MAX),
+            u64::MAX
+        );
+        for backend in [
+            BackendKind::SherpaStreaming,
+            BackendKind::SherpaOffline,
+            BackendKind::OpenaiHttp,
+            BackendKind::OpenaiRealtime,
+            BackendKind::Dashscope,
+            BackendKind::Gemini,
+        ] {
+            assert_eq!(file_timeout(None, backend, long), 600);
+        }
+        for explicit in [0, 7, 600, u64::MAX] {
+            assert_eq!(
+                file_timeout(Some(explicit), BackendKind::GeminiLive, long),
+                explicit
+            );
+        }
+    }
+
+    #[test]
+    fn file_commands_distinguish_omission_from_explicit_600() {
+        for command in ["transcribe", "stream"] {
+            for explicit in [None, Some("600"), Some("0")] {
+                let mut command_line = vec![
+                    "speechkit",
+                    command,
+                    "synthetic.wav",
+                    "--backend",
+                    "gemini-live",
+                ];
+                if let Some(value) = explicit {
+                    command_line.extend(["--timeout", value]);
+                }
+                let cli = Cli::try_parse_from(command_line).unwrap();
+                let timeout = match cli.command {
+                    Command::Transcribe(args) => args.timeout,
+                    Command::Stream(args) => args.timeout,
+                    _ => unreachable!(),
+                };
+                assert_eq!(timeout, explicit.map(|v| v.parse::<u64>().unwrap()));
+            }
+        }
+    }
 
     #[test]
     fn a_timeout_is_that_many_seconds_from_now() {

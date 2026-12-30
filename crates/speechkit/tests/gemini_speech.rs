@@ -414,12 +414,12 @@ fn bad_settings_are_rejected() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and network"]
 fn live_gemini_speech() {
-    let Some(key) = std::env::var("GEMINI_API_KEY")
+    // These tests are ignored by default. Explicit selection must never
+    // report success without exercising the service.
+    let key = std::env::var("GEMINI_API_KEY")
         .ok()
-        .filter(|k| !k.is_empty())
-    else {
-        return;
-    };
+        .filter(|k| !k.trim().is_empty())
+        .expect("explicit Gemini live test requires GEMINI_API_KEY");
     let config = GeminiSpeechConfig::new("gemini-3.8-flash-tts", Arc::new(Secret::new(key)));
     let backend = GeminiSpeech::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
     let audio = TtsEngine::new(backend)

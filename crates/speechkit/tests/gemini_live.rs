@@ -58,6 +58,8 @@ enum Mode {
     IdleDrop,
     OngoingFinals,
     OverlappingSpeech,
+    OverlappingSettles,
+    WordlessThenSpeech,
     LateInterimAfterEnd,
     CloseCode(u16),
 }
@@ -205,6 +207,29 @@ async fn serve_session(
                 .unwrap()
                 .audio
                 .push((Instant::now(), decoded.len() / 2));
+            if matches!(mode, Mode::OverlappingSettles | Mode::WordlessThenSpeech) {
+                let mut events = vec![activity("ACTIVITY_START", 0.0)];
+                if matches!(mode, Mode::OverlappingSettles) {
+                    events.push(
+                        json!({"serverContent":{"interimInputTranscription":{"text":"first"}}}),
+                    );
+                }
+                events.push(activity("ACTIVITY_END", 0.02));
+                events.push(activity("ACTIVITY_START", 0.03));
+                events
+                    .push(json!({"serverContent":{"interimInputTranscription":{"text":"second"}}}));
+                events.push(activity("ACTIVITY_END", 0.08));
+                if matches!(mode, Mode::OverlappingSettles) {
+                    events.push(final_reply("First."));
+                    events.push(json!({"serverContent":{"generationComplete":true}}));
+                }
+                events.push(final_reply("Second."));
+                events.push(json!({"serverContent":{"generationComplete":true}}));
+                if !send(&mut ws, events).await {
+                    return;
+                }
+                continue;
+            }
             if matches!(mode, Mode::OverlappingSpeech | Mode::LateInterimAfterEnd) {
                 let mut events = vec![activity("ACTIVITY_START", 0.0)];
                 if matches!(mode, Mode::OverlappingSpeech) {
@@ -795,6 +820,40 @@ fn idle_close_with_pending_speech_is_a_failure() {
 }
 
 #[test]
+fn overlapping_speech_and_wordless_cough_settle_in_input_order() {
+    for (mode, expected) in [
+        (
+            Mode::OverlappingSettles,
+            vec![(0, "First.".to_owned()), (1, "Second.".to_owned())],
+        ),
+        (
+            Mode::WordlessThenSpeech,
+            vec![(0, String::new()), (1, "Second.".to_owned())],
+        ),
+    ] {
+        let server = server(mode);
+        let backend = GeminiLiveTranscribe::new(
+            config(&server.url).with_finish_quiet(Duration::from_millis(100)),
+            CloudRuntime::owned(1).unwrap(),
+        )
+        .unwrap();
+        let events = events_of(&backend, &tone(1_600));
+        check_activity(&events);
+        assert_eq!(segments(&events), expected);
+        let ids = events
+            .iter()
+            .filter_map(|event| match event {
+                AsrEvent::Partial(p) => Some(p.utterance.0),
+                AsrEvent::Segment(s) => Some(s.utterance.0),
+                AsrEvent::SpeechEnded { utterance, .. } => Some(utterance.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(ids.windows(2).all(|p| p[0] <= p[1]), "{events:?}");
+    }
+}
+
+#[test]
 fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segments() {
     for mode in [Mode::OverlappingSpeech, Mode::LateInterimAfterEnd] {
         let server = server(mode);
@@ -955,12 +1014,12 @@ fn contract_offline() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and network"]
 fn live_gemini_live_transcribe() {
-    let Some(key) = std::env::var("GEMINI_API_KEY")
+    // These tests are ignored by default. Explicit selection must never
+    // report success without exercising the service.
+    let key = std::env::var("GEMINI_API_KEY")
         .ok()
-        .filter(|k| !k.is_empty())
-    else {
-        return;
-    };
+        .filter(|k| !k.trim().is_empty())
+        .expect("explicit Gemini live test requires GEMINI_API_KEY");
     let config =
         GeminiLiveTranscribeConfig::new("gemini-transcribe-live-1", Arc::new(Secret::new(key)));
     let backend = GeminiLiveTranscribe::new(config, CloudRuntime::owned(2).unwrap()).unwrap();

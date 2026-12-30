@@ -17,12 +17,13 @@ impl fmt::Display for UtteranceId {
 
 /// Text recognized so far for an utterance that is not finished yet.
 /// A later partial or segment for the same utterance replaces it.
+/// An empty partial clears the pending text without committing a segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Partial {
     /// The utterance this text belongs to.
     pub utterance: UtteranceId,
-    /// The text so far.
+    /// The text so far, or an empty string to clear the pending text.
     pub text: String,
 }
 
@@ -114,7 +115,8 @@ impl Turn {
 /// [`apply`](Self::apply) every [`AsrUpdate`] a reader receives, and show
 /// [`text`](Self::text) after each one. Every segment arrives once and in
 /// order, even to a reader that fell behind, so no other bookkeeping is
-/// needed. Speech and turn events change nothing. `Closed` drops the
+/// needed. An empty partial removes its pending text, without adding a
+/// committed segment. Speech and turn events change nothing. `Closed` drops the
 /// pending text, which the session abandons, so the text then matches the
 /// session's transcript.
 ///
@@ -149,13 +151,17 @@ impl LiveTranscript {
         Self::default()
     }
 
-    /// Applies an update: a `Partial` sets its utterance's pending text, a
-    /// `Segment` commits it, and `Closed` drops what is still pending.
+    /// Applies an update: a `Partial` sets or clears its utterance's pending
+    /// text, a `Segment` commits it, and `Closed` drops what is still pending.
     pub fn apply(&mut self, update: &AsrUpdate) {
         match update {
             AsrUpdate::Partial(partial) => {
-                self.partials
-                    .insert(partial.utterance, partial.text.clone());
+                if partial.text.is_empty() {
+                    self.partials.remove(&partial.utterance);
+                } else {
+                    self.partials
+                        .insert(partial.utterance, partial.text.clone());
+                }
             }
             AsrUpdate::Segment(segment) => {
                 self.partials.remove(&segment.utterance);
@@ -188,7 +194,9 @@ impl LiveTranscript {
 #[non_exhaustive]
 pub enum AsrUpdate {
     /// New pending text for an utterance, replacing its earlier pending
-    /// text.
+    /// text. An empty string clears its pending text; an empty final
+    /// utterance does not produce a segment. A reader joining after the
+    /// clear does not receive that stale clear.
     Partial(Partial),
     /// The final text of one utterance. It replaces the utterance's
     /// pending text.
@@ -335,6 +343,23 @@ mod tests {
         assert_eq!(live.text(), "Hello. bye");
         live.apply(&AsrUpdate::Closed(Ok(Transcript::default())));
         assert_eq!(live.text(), "Hello.", "pending text is abandoned");
+    }
+
+    #[test]
+    fn empty_partial_removes_only_matching_pending_utterance() {
+        let mut live = LiveTranscript::new();
+        for (utterance, text) in [(1, "wrong"), (2, "keep"), (1, "")] {
+            live.apply(&AsrUpdate::Partial(Partial {
+                utterance: UtteranceId(utterance),
+                text: text.into(),
+            }));
+        }
+        assert_eq!(live.text(), "keep");
+        assert!(
+            !live.partials.contains_key(&UtteranceId(1)),
+            "empty partial removes the pending entry, not just its visible text"
+        );
+        assert_eq!(live.partials.len(), 1);
     }
 
     #[test]

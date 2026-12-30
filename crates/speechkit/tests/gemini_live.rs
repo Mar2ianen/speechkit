@@ -23,11 +23,11 @@ use serde_json::{Value, json};
 use speechkit::cloud::{CloudRuntime, GeminiLiveTranscribe, GeminiLiveTranscribeConfig};
 use speechkit::{
     Secret, SpeechError,
-    asr::{AsrBackend, AsrEngine, AsrEvent, AsrFailure, AsrOptions, AsrUpdate, AsrUpdates},
+    asr::{AsrBackend, AsrEngine, AsrEvent, AsrOptions, AsrUpdate, AsrUpdates},
 };
 use speechkit_testkit::{
     asr::Collected,
-    contract::asr::{check_activity, options, run_asr_contract, tone},
+    contract::asr::{options, run_asr_contract, tone},
     eventually, secs,
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -61,16 +61,27 @@ enum Mode {
     OverlappingSettles,
     WordlessThenSpeech,
     ExplicitEmptyThenSpeech,
+    PendingEmptyThenSpeech,
     DelayedFinalWithoutInterim,
     LateInterimAfterEnd,
-    PriorFinalThenFailure {
-        overlap: bool,
+    TerminalTextShape(TerminalTextShape),
+    PriorFinalThenEnd {
+        later_final: bool,
     },
     CloseCode(u16),
 }
 
+#[derive(Clone, Copy)]
+enum TerminalTextShape {
+    Missing,
+    Null,
+    Number,
+    ExplicitEmpty,
+}
+
 #[derive(Default)]
 struct Observations {
+    setups: usize,
     audio: Vec<(Instant, usize)>,
     end: Vec<Instant>,
 }
@@ -174,6 +185,7 @@ async fn serve_session(
         let request: Value = serde_json::from_str(&text).unwrap();
         let mut replies = Vec::new();
         if request.get("setup").is_some() {
+            observed.lock().unwrap().setups += 1;
             assert_eq!(request["setup"]["model"], "models/gemini-transcribe-live-1");
             assert_eq!(
                 request["setup"]["generationConfig"]["responseModalities"],
@@ -217,16 +229,23 @@ async fn serve_session(
                 Mode::OverlappingSettles
                     | Mode::WordlessThenSpeech
                     | Mode::ExplicitEmptyThenSpeech
+                    | Mode::PendingEmptyThenSpeech
                     | Mode::DelayedFinalWithoutInterim
             ) {
                 let mut events = vec![activity("ACTIVITY_START", 0.0)];
-                if matches!(mode, Mode::OverlappingSettles) {
+                if matches!(
+                    mode,
+                    Mode::OverlappingSettles | Mode::PendingEmptyThenSpeech
+                ) {
                     events.push(
                         json!({"serverContent":{"interimInputTranscription":{"text":"first"}}}),
                     );
                 }
                 events.push(activity("ACTIVITY_END", 0.02));
-                if matches!(mode, Mode::ExplicitEmptyThenSpeech) {
+                if matches!(
+                    mode,
+                    Mode::ExplicitEmptyThenSpeech | Mode::PendingEmptyThenSpeech
+                ) {
                     events.push(final_reply(""));
                     events.push(json!({"serverContent":{"generationComplete":true}}));
                 }
@@ -244,6 +263,25 @@ async fn serve_session(
                 events.push(final_reply("Second."));
                 events.push(json!({"serverContent":{"generationComplete":true}}));
                 if !send(&mut ws, events).await {
+                    return;
+                }
+                continue;
+            }
+            if let Mode::TerminalTextShape(shape) = mode {
+                let finalized = match shape {
+                    TerminalTextShape::Missing => json!({}),
+                    TerminalTextShape::Null => json!({"text": null}),
+                    TerminalTextShape::Number => json!({"text": 7}),
+                    TerminalTextShape::ExplicitEmpty => json!({"text": ""}),
+                };
+                if !send(
+                    &mut ws,
+                    vec![
+                        final_reply("Confirmed."),
+                        json!({"serverContent":{"interimInputTranscription":{"text":"pending"}}}),
+                        json!({"serverContent":{"inputTranscription":finalized,"generationComplete":true}}),
+                    ],
+                ).await {
                     return;
                 }
                 continue;
@@ -268,7 +306,7 @@ async fn serve_session(
                 }
                 continue;
             }
-            if let Mode::PriorFinalThenFailure { overlap } = mode {
+            if let Mode::PriorFinalThenEnd { later_final } = mode {
                 let events = if frames == 1_600 {
                     vec![
                         activity("ACTIVITY_START", 0.0),
@@ -283,12 +321,12 @@ async fn serve_session(
                         activity("ACTIVITY_END", 0.18),
                         json!({"serverContent":{"generationComplete":true,"turnComplete":true}}),
                     ]
-                } else if frames == 4_800 && overlap {
+                } else if frames == 4_800 && later_final {
                     vec![
                         activity("ACTIVITY_START", 0.25),
                         json!({"serverContent":{"interimInputTranscription":{"text":"competing"}}}),
                         activity("ACTIVITY_END", 0.28),
-                        final_reply("Unattributable."),
+                        final_reply("Later receipt."),
                     ]
                 } else {
                     Vec::new()
@@ -523,7 +561,28 @@ fn events_of(backend: &dyn AsrBackend, audio: &[f32]) -> Vec<AsrEvent> {
         "unexpected asynchronous session failure: {:?}",
         sent.failure()
     );
-    sent.take()
+    let events = sent.take();
+    check_continuous_events(&events);
+    events
+}
+
+fn check_continuous_events(events: &[AsrEvent]) {
+    assert!(
+        events
+            .iter()
+            .all(|e| matches!(e, AsrEvent::Partial(_) | AsrEvent::Segment(_)))
+    );
+    let mut end = Duration::ZERO;
+    let mut last_id = None;
+    for event in events {
+        if let AsrEvent::Segment(segment) = event {
+            assert_eq!(segment.start, end);
+            assert!(segment.end >= segment.start);
+            assert!(last_id.is_none_or(|id| segment.utterance > id));
+            end = segment.end;
+            last_id = Some(segment.utterance);
+        }
+    }
 }
 
 fn segments(events: &[AsrEvent]) -> Vec<(u64, String)> {
@@ -544,12 +603,12 @@ fn interim_partials_then_a_final_segment() {
     let caps = backend.capabilities();
     assert!(
         caps.reports_partials
-            && caps.reports_activity
+            && !caps.reports_activity
             && caps.accepts_hints
             && caps.accepts_language
     );
     let events = events_of(&backend, &tone(16_000));
-    check_activity(&events);
+    check_continuous_events(&events);
     let partials: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -562,17 +621,6 @@ fn interim_partials_then_a_final_segment() {
         "{partials:?}"
     );
     assert_eq!(segments(&events), [(0, "hello world".to_owned())]);
-    // Activity comes from the service with audio offsets.
-    let started = events.iter().find_map(|event| match event {
-        AsrEvent::SpeechStarted { at } => Some(*at),
-        _ => None,
-    });
-    let ended = events.iter().find_map(|event| match event {
-        AsrEvent::SpeechEnded { at, utterance } if utterance.0 == 0 => Some(*at),
-        _ => None,
-    });
-    assert_eq!(started, Some(Duration::ZERO));
-    assert_eq!(ended, Some(Duration::from_secs(1)));
     let segment = events
         .iter()
         .find_map(|event| match event {
@@ -585,7 +633,8 @@ fn interim_partials_then_a_final_segment() {
 }
 
 #[test]
-fn activity_options_are_accepted() {
+fn activity_options_are_rejected_before_backend_open() {
+    // The local peer records setups; capability rejection must not open it.
     let server = server(Mode::Normal);
     let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
     for opts in [
@@ -593,18 +642,17 @@ fn activity_options_are_accepted() {
         AsrOptions::default().with_end_after_silence(Duration::from_secs(1)),
         AsrOptions::default().with_no_speech_timeout(Duration::from_secs(1)),
     ] {
-        let session = engine
-            .start(
-                speechkit::SampleRate::HZ_16000,
-                opts,
-                Duration::from_secs(10),
-            )
+        let failure = engine
+            .start(speechkit::SampleRate::HZ_16000, opts, secs(10))
+            .err()
             .unwrap();
-        drop(session);
+        assert!(matches!(failure, SpeechError::Unsupported(_)));
     }
-    assert!(eventually(Duration::from_secs(5), || engine
-        .active_sessions()
-        == 0));
+    assert_eq!(engine.active_sessions(), 0);
+    assert_eq!(server.closed.load(Ordering::SeqCst), 0);
+    let observed = server.observed.lock().unwrap();
+    assert_eq!(observed.setups, 0);
+    assert!(observed.audio.is_empty());
 }
 
 #[test]
@@ -639,7 +687,7 @@ fn a_go_away_before_any_interim_finalizes_on_the_old_connection() {
     // reconnect winds the old connection down, the service finalizes
     // its speech there, and the stream goes on.
     let events = events_of(&backend, &tone(3_200));
-    check_activity(&events);
+    check_continuous_events(&events);
     assert_eq!(
         segments(&events),
         [(0, "recovered".to_owned()), (1, "hello world".to_owned())],
@@ -655,7 +703,7 @@ fn a_go_away_tail_uses_the_final_not_the_interim() {
     // Interim text the service never finalized must not become a
     // segment: the final the wind-down elicits replaces it whole.
     let events = events_of(&backend, &tone(3_200));
-    check_activity(&events);
+    check_continuous_events(&events);
     assert_eq!(
         segments(&events),
         [(0, "hello full".to_owned()), (1, "hello world".to_owned())],
@@ -669,7 +717,7 @@ fn two_finals_after_the_end_of_the_audio_both_arrive() {
     let backend =
         GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
     let events = events_of(&backend, &tone(1_600));
-    check_activity(&events);
+    check_continuous_events(&events);
     assert_eq!(
         segments(&events),
         [(0, "one.".to_owned()), (1, "two.".to_owned())],
@@ -810,7 +858,7 @@ fn repeated_lifetime_rotations_preserve_distinct_utterances() {
     )
     .unwrap();
     let events = events_of(&backend, &tone(12_800));
-    check_activity(&events);
+    check_continuous_events(&events);
     let segments = segments(&events);
     assert!(segments.len() >= 3, "{segments:?}");
     assert!(
@@ -827,7 +875,7 @@ fn ongoing_finals_account_for_all_submitted_frames() {
     let backend =
         GeminiLiveTranscribe::new(config(&server.url), CloudRuntime::owned(1).unwrap()).unwrap();
     let events = events_of(&backend, &tone(4_800));
-    check_activity(&events);
+    check_continuous_events(&events);
     let ends: Vec<_> = events
         .iter()
         .filter_map(|e| {
@@ -868,39 +916,90 @@ fn idle_close_with_pending_speech_is_a_failure() {
 }
 
 #[test]
-fn explicit_empty_final_and_later_speech_settle_in_input_order() {
-    let mode = Mode::ExplicitEmptyThenSpeech;
-    let expected = vec![(0, String::new()), (1, "Second.".to_owned())];
-    let server = server(mode);
-    let backend = GeminiLiveTranscribe::new(
-        config(&server.url).with_finish_quiet(Duration::from_millis(100)),
-        CloudRuntime::owned(1).unwrap(),
-    )
-    .unwrap();
-    let events = events_of(&backend, &tone(1_600));
-    check_activity(&events);
-    assert_eq!(segments(&events), expected);
-    let ids = events
-        .iter()
-        .filter_map(|event| match event {
-            AsrEvent::Partial(p) => Some(p.utterance.0),
-            AsrEvent::Segment(s) => Some(s.utterance.0),
-            AsrEvent::SpeechEnded { utterance, .. } => Some(utterance.0),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert!(ids.windows(2).all(|p| p[0] <= p[1]), "{events:?}");
+fn unlabelled_finals_are_committed_in_arrival_order_without_vad_ids() {
+    for (mode, expected) in [
+        (
+            Mode::ExplicitEmptyThenSpeech,
+            vec![(0, "Second.".to_owned())],
+        ),
+        (Mode::WordlessThenSpeech, vec![(0, "Second.".to_owned())]),
+        (
+            Mode::PendingEmptyThenSpeech,
+            vec![(0, String::new()), (1, "Second.".to_owned())],
+        ),
+        (
+            Mode::DelayedFinalWithoutInterim,
+            vec![(0, "First.".to_owned()), (1, "Second.".to_owned())],
+        ),
+        (
+            Mode::OverlappingSettles,
+            vec![(0, "First.".to_owned()), (1, "Second.".to_owned())],
+        ),
+    ] {
+        let server = server(mode);
+        let backend = GeminiLiveTranscribe::new(
+            config(&server.url).with_finish_quiet(Duration::from_millis(100)),
+            CloudRuntime::owned(1).unwrap(),
+        )
+        .unwrap();
+        let events = events_of(&backend, &tone(1_600));
+        assert_eq!(segments(&events), expected);
+        // Arrival order is independent of the mock's VAD offsets.
+        for event in events {
+            if let AsrEvent::Segment(segment) = event {
+                assert_eq!(segment.end, Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 #[test]
-fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segments() {
-    for mode in [
-        Mode::OverlappingSpeech,
-        Mode::LateInterimAfterEnd,
-        Mode::WordlessThenSpeech,
-        Mode::OverlappingSettles,
-        Mode::DelayedFinalWithoutInterim,
+fn malformed_final_after_interim_fails_without_retiring_it_as_empty() {
+    for shape in [
+        TerminalTextShape::Missing,
+        TerminalTextShape::Null,
+        TerminalTextShape::Number,
+        TerminalTextShape::ExplicitEmpty,
     ] {
+        let server = server(Mode::TerminalTextShape(shape));
+        let backend = GeminiLiveTranscribe::new(
+            config(&server.url)
+                .with_timeout(Duration::from_secs(1))
+                .with_finish_quiet(Duration::from_millis(100)),
+            CloudRuntime::owned(1).unwrap(),
+        )
+        .unwrap();
+        let col = Collected::default();
+        let mut stream = backend.open(&options(), col.events()).unwrap();
+        let result = stream.accept(&tone(1_600)).and_then(|()| stream.finish());
+        let explicit = matches!(shape, TerminalTextShape::ExplicitEmpty);
+        if explicit {
+            assert!(result.is_ok());
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(&error, SpeechError::Backend { .. }));
+            assert!(!error.retryable());
+            assert_eq!(
+                std::error::Error::source(&error).unwrap().to_string(),
+                "the server sent an input transcription without string text"
+            );
+        }
+        drop(stream);
+        let events = col.take();
+        check_continuous_events(&events);
+        assert!(events.iter().any(|e| matches!(e, AsrEvent::Partial(p)
+            if p.utterance.0 == 1 && p.text == "pending")));
+        let mut expected = vec![(0, "Confirmed.".to_owned())];
+        if explicit {
+            expected.push((1, String::new()));
+        }
+        assert_eq!(segments(&events), expected);
+    }
+}
+
+#[test]
+fn unconfirmed_interim_fails_without_inventing_segments() {
+    for mode in [Mode::OverlappingSpeech, Mode::LateInterimAfterEnd] {
         let server = server(mode);
         let backend = GeminiLiveTranscribe::new(
             config(&server.url)
@@ -911,39 +1010,52 @@ fn overlapping_unconfirmed_speech_and_late_interim_fail_without_inventing_segmen
         .unwrap();
         let col = Collected::default();
         let mut stream = backend.open(&options(), col.events()).unwrap();
-        let error = match stream.accept(&tone(1_600)) {
-            Ok(()) => stream.finish().unwrap_err(),
-            Err(error) => error,
-        };
-        assert!(error.retryable());
-        if !matches!(mode, Mode::LateInterimAfterEnd) {
-            assert!(
-                std::error::Error::source(&error)
-                    .unwrap()
-                    .to_string()
-                    .contains("ambiguous")
-            );
-        }
+        stream.accept(&tone(1_600)).unwrap();
+        assert!(stream.finish().unwrap_err().retryable());
         drop(stream);
-        assert!(segments(&col.take()).is_empty());
+        let events = col.take();
+        check_continuous_events(&events);
+        assert!(segments(&events).is_empty());
+    }
+}
+
+fn wait_for_transcript_update(
+    updates: &mut AsrUpdates,
+    observed: &mut Vec<AsrUpdate>,
+    final_id: bool,
+) {
+    loop {
+        let event = updates.recv(secs(10)).unwrap();
+        assert!(
+            !matches!(&event, AsrUpdate::Closed(_)),
+            "closed before expected transcript update"
+        );
+        let done = if final_id {
+            matches!(&event, AsrUpdate::Segment(s) if s.utterance.0 == 0)
+        } else {
+            matches!(&event, AsrUpdate::Partial(p) if p.utterance.0 == 1)
+        };
+        observed.push(event);
+        if done {
+            return;
+        }
     }
 }
 
 #[test]
-fn missing_final_preserves_confirmed_history_and_never_commits_unknown_turn() {
-    check_confirmed_history_before_failure(false);
+fn incomplete_continuous_history_retains_prior_final_without_fake_activity() {
+    check_continuous_history(false);
 }
 
 #[test]
-fn ambiguous_overlap_preserves_confirmed_history_and_never_commits_unknown_turn() {
-    check_confirmed_history_before_failure(true);
+fn later_final_after_overlapping_vad_preserves_continuous_history() {
+    check_continuous_history(true);
 }
 
-fn check_confirmed_history_before_failure(overlap: bool) {
-    let server = server(Mode::PriorFinalThenFailure { overlap });
+fn check_continuous_history(later_final: bool) {
+    let server = server(Mode::PriorFinalThenEnd { later_final });
     let backend = GeminiLiveTranscribe::new(
         config(&server.url)
-            .with_activity_lag(Duration::from_millis(100))
             .with_timeout(Duration::from_secs(1))
             .with_finish_quiet(Duration::from_millis(100)),
         CloudRuntime::owned(1).unwrap(),
@@ -951,122 +1063,61 @@ fn check_confirmed_history_before_failure(overlap: bool) {
     .unwrap();
     let engine = AsrEngine::new(backend);
     let session = engine
-        .start(
-            speechkit::SampleRate::HZ_16000,
-            options().with_turn_end(Duration::from_millis(10)),
-            secs(10),
-        )
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(10))
         .unwrap();
     let mut updates = session.updates();
-    session.push(tone(1_600), secs(10)).unwrap();
-    // Wait for the first final and its end before submitting later audio.
-    // The test must not depend on the replay reader racing the next send.
     let mut observed = Vec::new();
-    wait_for_end(&mut updates, &mut observed, 0);
-    assert_eq!(
-        observed
-            .iter()
-            .filter(|e| matches!(e, AsrUpdate::Segment(_)))
-            .count(),
-        1
-    );
     session.push(tone(1_600), secs(10)).unwrap();
-    wait_for_end(&mut updates, &mut observed, 1);
-    // The overlap fixture can fail as soon as the final reaches the reader;
-    // either submission or finish may observe that same terminal error.
-    let pushed = session.push(tone(1_600), secs(10));
-    if !overlap {
-        pushed.unwrap();
-    }
-    let failure = session.finish(secs(10)).unwrap_err();
-    assert!(failure.error.retryable());
-    let reason = if overlap {
-        "ambiguous overlapping speech"
+    wait_for_transcript_update(&mut updates, &mut observed, true);
+    session.push(tone(1_600), secs(10)).unwrap();
+    wait_for_transcript_update(&mut updates, &mut observed, false);
+    session.push(tone(1_600), secs(10)).unwrap();
+    let result = session.finish(secs(10));
+    let expected = if later_final {
+        result.unwrap()
     } else {
-        "did not finalize"
+        let failure = result.unwrap_err();
+        assert!(failure.error.retryable());
+        failure.confirmed
     };
-    assert!(
-        std::error::Error::source(&failure.error)
-            .unwrap()
-            .to_string()
-            .contains(reason)
-    );
-    assert_eq!(failure.confirmed.segments.len(), 1);
-    let segment = &failure.confirmed.segments[0];
-    assert_eq!(segment.utterance.0, 0);
-    assert_eq!(segment.text, "Confirmed.");
-    assert_eq!(segment.start, Duration::ZERO);
-    assert_eq!(segment.end, Duration::from_millis(100));
+    assert_eq!(expected.segments.len(), if later_final { 2 } else { 1 });
+    assert_eq!(expected.segments[0].utterance.0, 0);
+    assert_eq!(expected.segments[0].text, "Confirmed.");
+    assert_eq!(expected.segments[0].start, Duration::ZERO);
+    assert_eq!(expected.segments[0].end, Duration::from_millis(100));
+    if later_final {
+        assert_eq!(expected.duration, Duration::from_millis(300));
+        assert_eq!(expected.segments[1].utterance.0, 1);
+        assert_eq!(expected.segments[1].text, "Later receipt.");
+        assert_eq!(expected.segments[1].start, Duration::from_millis(100));
+        assert_eq!(expected.segments[1].end, Duration::from_millis(300));
+    }
     loop {
         let event = updates.recv(secs(10)).unwrap();
-        let closed = matches!(&event, AsrUpdate::Closed(_));
-        observed.push(event);
-        if closed {
+        if let AsrUpdate::Closed(result) = event {
+            let closed = if later_final {
+                result.unwrap()
+            } else {
+                result.unwrap_err().confirmed
+            };
+            assert_eq!(closed, expected);
             break;
         }
-    }
-    assert_confirmed_history(observed, &failure);
-}
-
-// Preserve every observed event and wait for the exact ID before feeding
-// more audio. A prematurely closed session is an assertion failure.
-fn wait_for_end(updates: &mut AsrUpdates, observed: &mut Vec<AsrUpdate>, id: u64) {
-    loop {
-        let event = updates.recv(secs(10)).unwrap();
-        assert!(
-            !matches!(&event, AsrUpdate::Closed(_)),
-            "session ended before the expected interval {id}"
-        );
-        let ended = matches!(&event, AsrUpdate::SpeechEnded { utterance, .. } if utterance.0 == id);
         observed.push(event);
-        if ended {
-            return;
-        }
     }
-}
-
-fn assert_confirmed_history(observed: Vec<AsrUpdate>, failure: &AsrFailure) {
-    let mut committed = Vec::new();
-    let mut turns = Vec::new();
-    let mut partials = Vec::new();
-    let mut starts = Vec::new();
-    let mut ends = Vec::new();
-    for event in observed {
-        match event {
-            AsrUpdate::Segment(s) => committed.push(s),
-            AsrUpdate::TurnEnded(turn) => turns.push(turn),
-            AsrUpdate::Partial(p) => partials.push(p),
-            AsrUpdate::SpeechStarted { at } => starts.push(at),
-            AsrUpdate::SpeechEnded { at, utterance } => ends.push((at, utterance.0)),
-            AsrUpdate::Closed(result) => {
-                assert_eq!(
-                    result.unwrap_err().confirmed.segments,
-                    failure.confirmed.segments
-                );
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(committed, failure.confirmed.segments);
-    assert_eq!(turns.len(), 1);
-    assert_eq!(turns[0].segments, committed);
-    assert_eq!(turns[0].start, Duration::ZERO);
-    assert_eq!(turns[0].end, Duration::from_millis(20));
-    assert_eq!(
-        partials
+    assert!(
+        observed
             .iter()
-            .map(|p| (p.utterance.0, p.text.as_str()))
-            .collect::<Vec<_>>(),
-        [(1, "unconfirmed")]
+            .all(|e| matches!(e, AsrUpdate::Partial(_) | AsrUpdate::Segment(_)))
     );
-    assert_eq!(starts, [Duration::ZERO, Duration::from_millis(150)]);
-    assert_eq!(
-        ends,
-        [
-            (Duration::from_millis(20), 0),
-            (Duration::from_millis(180), 1)
-        ]
-    );
+    let segments: Vec<_> = observed
+        .into_iter()
+        .filter_map(|e| match e {
+            AsrUpdate::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(segments, expected.segments);
 }
 
 #[test]

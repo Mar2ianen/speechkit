@@ -63,13 +63,12 @@ pub(crate) enum Event {
     /// A speculative transcript of the speech in flight, replacing the
     /// earlier interim text of its utterance.
     Interim(String),
-    /// The finalized transcript of one speech segment. Empty when the
-    /// service sends none.
+    /// A final input transcript receipt. Empty only when the text field
+    /// explicitly contains a string of length zero.
     Final(String),
-    /// The segment's generation completed: its final transcript was
-    /// sent just before. This is per-segment, not a session end.
+    /// Model-output generation completed, not an input transcript ACK.
     GenerationComplete,
-    /// The turn ended: the segment's speech is over.
+    /// Model-output turn completed, not an input transcript ACK.
     TurnComplete,
     /// Server VAD found speech starting at this offset in the audio
     /// sent on this connection.
@@ -141,8 +140,18 @@ pub(crate) fn parse(value: &Value) -> Vec<Event> {
         events.push(Event::Interim(text.to_owned()));
     }
     if let Some(finalized) = content.get("inputTranscription") {
-        let text = finalized["text"].as_str().unwrap_or_default().to_owned();
-        events.push(Event::Final(text));
+        // A missing, null, or non-string text is not an explicit
+        // empty transcript. Never use it to retire a pending hypothesis.
+        // Do not echo arbitrary provider values in a protocol error.
+        let Some(text) = finalized.get("text").and_then(Value::as_str) else {
+            events.push(Event::Error(SpeechError::backend(
+                BACKEND,
+                false,
+                "the server sent an input transcription without string text",
+            )));
+            return events;
+        };
+        events.push(Event::Final(text.to_owned()));
     }
     if content["generationComplete"].as_bool() == Some(true) {
         events.push(Event::GenerationComplete);
@@ -198,6 +207,42 @@ mod tests {
     }
 
     #[test]
+    fn malformed_present_final_is_a_protocol_error_not_an_empty_final() {
+        for malformed in [
+            json!({}),
+            json!({"text": null}),
+            json!({"text": 12}),
+            json!({"text": false}),
+            json!({"text": ["unexpected"]}),
+            json!({"text": {"unexpected": "value"}}),
+            json!(null),
+            json!("not an object"),
+        ] {
+            let events = parse(&json!({
+                "serverContent": {
+                    "inputTranscription": malformed,
+                    "generationComplete": true,
+                    "turnComplete": true
+                }
+            }));
+            assert!(matches!(
+                &events[..],
+                [Event::Error(error)]
+                    if !error.retryable()
+                        && std::error::Error::source(error).unwrap().to_string()
+                            == "the server sent an input transcription without string text"
+            ));
+        }
+        let absent = parse(&json!({"serverContent": {"generationComplete": true}}));
+        assert!(matches!(&absent[..], [Event::GenerationComplete]));
+        // Malformed optional interim receipts do not create or retire an ID.
+        for malformed in [json!({}), json!({"text": null}), json!({"text": 12})] {
+            let events = parse(&json!({"serverContent": {"interimInputTranscription": malformed}}));
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
     fn decodes_server_messages() {
         let parse_str = |s: &str| parse(&serde_json::from_str(s).unwrap());
         assert!(matches!(
@@ -231,8 +276,8 @@ mod tests {
         );
         let interim = parse_str(r#"{"serverContent":{"interimInputTranscription":{"text":"he"}}}"#);
         assert!(matches!(&interim[..], [Event::Interim(text)] if text == "he"));
-        // A finalized segment whose text was cleared arrives with none.
-        let cleared = parse_str(r#"{"serverContent":{"inputTranscription":{}}}"#);
+        // An explicitly empty string is distinct from an absent field.
+        let cleared = parse_str(r#"{"serverContent":{"inputTranscription":{"text":""}}}"#);
         assert!(matches!(&cleared[..], [Event::Final(text)] if text.is_empty()));
         assert!(parse_str(r#"{"usageMetadata":{"totalTokenCount":3}}"#).is_empty());
         assert!(parse_str(r#"{"serverContent":{"interrupted":true}}"#).is_empty());

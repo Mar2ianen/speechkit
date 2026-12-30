@@ -641,7 +641,7 @@ Where speech activity comes from:
 | `OpenAiRealtime`                                           | The service's voice detection (`input_audio_buffer.speech_started` and `speech_stopped`). This is on by default.                                                      |
 | `DashScopeAsr`                                             | The service's sentence boundaries.                                                                                                                                    |
 | `GeminiTranscribe`                                         | None. Batch transcription reports a final transcript; wrap it with a VAD for speech activity and utterance-by-utterance recognition. |
-| `GeminiLiveTranscribe`                                     | The service's speech activity events and audio offsets, subject to the configured maximum activity lag. |
+| `GeminiLiveTranscribe`                                     | None. Continuous partials and finals; advisory VAD is internal only. Use batch with a VAD for speech-aligned turns. |
 | `sherpa::process::IsolatedAsr`                             | The model in the worker.                                                                                                                                              |
 
 A backend that can't report activity says so in its capabilities. Then
@@ -662,23 +662,23 @@ OpenAiSpeech::new(config, runtime)            // a TtsBackend
 DashScopeAsr::new(config, runtime) / DashScopeTts::new(config, runtime)
 GeminiTranscribe::new(config, runtime)       // batch Interactions API; AsrBackend
                                              // and OfflineRecognizer behind a VAD
-GeminiLiveTranscribe::new(config, runtime)   // live WebSocket; partials + speech activity
+GeminiLiveTranscribe::new(config, runtime)   // live WebSocket; continuous partials + finals
 GeminiSpeech::new(config, runtime)           // batch Interactions API; TtsBackend
 
 // Each config's new() takes what the service requires: a model, and an API
 // key (a Secret) where the service always needs one. A with_ covers the
 // rest: the endpoint, a key for servers that take one, a timeout for each
-// network call, and, for the streaming services, with_activity_lag: how far
-// behind the audio the service may report speech (default 1 s).
+// network call, and, for activity-reporting streaming services,
+// with_activity_lag: how far behind the audio the service may report speech.
 // DashScopeTtsConfig::new also takes the voice list, a Vec<Voice>: the
 // service cannot list its voices and no default list fits every model, so it
 // is required, and DashScopeTts::new rejects an empty list.
 // Gemini configs require a model and API key. Both transcription backends
 // accept language and session vocabulary hints. GeminiTranscribeConfig
 // also supports smart mode (whole transcript) and a per-request timeout.
-// GeminiLiveTranscribeConfig is verbatim; with_activity_lag configures
-// maximum activity-report lag, with_finish_quiet the post-send quiet
-// observation interval, and with_timeout the service wait timeout.
+// GeminiLiveTranscribeConfig is verbatim; with_finish_quiet configures
+// the post-send quiet observation interval, and with_timeout the service
+// wait timeout. Its with_activity_lag remains a compatibility no-op.
 // GeminiSpeechConfig supports endpoint, voices, PCM sample rate, timeout.
 ```
 
@@ -688,7 +688,13 @@ fields. Use `VadBackend` with longer audio to split it by utterance.
 Gemini Live normally paces audio at real time, including file input, with
 bounded catch-up after reconnect. Allow for playback duration in the caller's
 session deadline. The live finish quiet interval observes late responses,
-not an explicit end-of-stream service acknowledgement.
+not an explicit end-of-stream service acknowledgement. Final transcripts
+are committed in arrival order, with approximate segment times from the
+previous committed end to the audio submitted when the receipt arrives.
+Partials share a client ID until the next final (an explicit empty final
+can retire a partial). These are not speech-aligned utterances or timestamps.
+Live exposes no activity, turn ends, pause endpointing, or no-speech timeout;
+use Gemini batch behind `VadBackend` for those features.
 
 ### Server (`speechkit::server`)
 

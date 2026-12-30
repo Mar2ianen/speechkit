@@ -43,9 +43,8 @@ pub struct GeminiLiveTranscribeConfig {
     /// The default language, overridden by a session's language. A
     /// BCP-47 code such as `ru-RU`; none means automatic detection.
     pub language: Option<String>,
-    /// How far behind the audio sent the service may report speech
-    /// activity. While it reports nothing, activity is taken as known
-    /// up to the audio sent minus this. Default: 1 s.
+    /// Retained for source compatibility; Live no longer reports public
+    /// speech activity, and this value has no effect.
     pub activity_lag: Duration,
     /// The limit for connecting and for each wait on the service.
     /// Default: 30 s.
@@ -95,7 +94,8 @@ impl GeminiLiveTranscribeConfig {
         self
     }
 
-    /// Sets how far behind the audio the service may report speech.
+    /// Retained for source compatibility; Live does not expose activity,
+    /// so the configured lag has no effect.
     #[must_use]
     pub fn with_activity_lag(mut self, lag: Duration) -> Self {
         self.activity_lag = lag;
@@ -151,47 +151,32 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
     }
 }
 
-/// Streaming transcription through the Gemini Live API.
+/// Continuous transcription through the Gemini Live API.
 ///
-/// Each session opens its own WebSocket; audio streams as 16 kHz PCM16
-/// in the chunks the session feeds, interim hypotheses arrive as
-/// partial results while the speaker talks, and each finalized
-/// transcript becomes a segment. The service reports speech activity
-/// with audio offsets, and this backend reports it (assuming a stated
-/// maximum lag, [`with_activity_lag`](GeminiLiveTranscribeConfig::with_activity_lag));
-/// it sends no word timestamps, so a segment ends at the audio sent
-/// when its final arrived. The service paces its processing by the
-/// audio's arrival. The backend bounds audio chunks and normally paces
-/// callers at realtime speed, including file input. After a reconnect it
-/// recovers bounded delay at up to 1.25x speed. The service's tolerance
-/// for that catch-up rate has not been verified against a real endpoint.
-/// Finishing waits for a
-/// configurable quiet interval, because generation completion is per segment
-/// and the service provides no session-wide acknowledgement.
+/// Each session opens a WebSocket and streams 16 kHz PCM16. Nonempty
+/// interim hypotheses share a client ID until the next final receipt;
+/// every nonempty final is committed in arrival order, and an explicit
+/// empty final retires an existing partial. This is a client convention,
+/// not an association with a service speech interval. The service does not
+/// correlate input transcripts with VAD events or guarantee their order.
+/// No public speech activity, turn detection or silence endpointing is
+/// supported. Use batch transcription behind a VAD for speech-aligned turns.
 ///
-/// The service keeps a connection for ten minutes. A stream reconnects
-/// when the service warns it will close the connection, or at the first
-/// pause after nine tenths of that limit (forced after 59/60 of the limit),
-/// checked when audio is pushed: the old
-/// connection is wound down first, accepting confirmed finals until the
-/// configured quiet boundary (only an ended interval with no nonempty
-/// hypothesis may close implicitly empty; interim text needs an explicit final),
-/// and times and utterance IDs go on across connections. Before the observed
-/// 120-second idle limit, the next input rotates the connection. A clean idle
-/// close with no observed outstanding speech is resumed on next input.
-/// The protocol has no acknowledgement of all submitted audio, so unusually
-/// late unseen finals remain possible; a longer quiet interval trades latency
-/// for a wider observation window. Later activity can overlap a pending
-/// transcript. A missing interim is not evidence of wordlessness. If later
-/// speech begins while an earlier ended interval remains unresolved, a final
-/// cannot be attributed safely: the Live API does not guarantee input
-/// transcription ordering or supply interval IDs. Ambiguous partials are
-/// suppressed, and ambiguous final receipts or an unresolved overlap at
-/// finish produce a retryable backend error, without inventing segments.
-/// A uniquely eligible ended interval without a nonempty hypothesis may still
-/// close empty at finishing quiet. Generation or turn completion cannot
-/// certify a missing input final for an interval with interim words. An
-/// explicit empty final can settle a uniquely eligible interval.
+/// Segment times are approximate: start is the previous committed end
+/// (zero initially), and end is the audio submitted when the final arrives.
+/// They remain monotonic across reconnects, but are not speech timestamps.
+/// The backend normally paces audio at realtime speed, including file input;
+/// bounded reconnect catch-up is at most 1.25x realtime. Its tolerance has
+/// not been verified against a real endpoint.
+///
+/// The service keeps a connection for ten minutes. The stream rotates on a
+/// warning or at the first advisory VAD pause after nine tenths of the limit
+/// (forced after 59/60); VAD is used only for rotation and idle recovery.
+/// The old connection is wound down first. IDs and audio offsets continue
+/// across connections. Finishing waits a configurable quiet interval after
+/// end-of-audio; this is not a session-wide service acknowledgement. An
+/// unresolved nonempty interim fails rather than becoming an empty or
+/// fabricated segment. Unusually late unseen finals remain possible.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
     config: Arc<GeminiLiveTranscribeConfig>,
@@ -236,7 +221,6 @@ impl GeminiLiveTranscribe {
         }
         let mut caps = AsrCapabilities::new(SampleRate::HZ_16000);
         caps.reports_partials = true;
-        caps.reports_activity = true;
         caps.accepts_language = true;
         caps.accepts_hints = true;
         caps.punctuated = true;
@@ -258,6 +242,7 @@ impl AsrBackend for GeminiLiveTranscribe {
     }
 
     fn open(&self, opts: &AsrOptions, sink: AsrEvents) -> Result<Box<dyn AsrStream>, SpeechError> {
+        crate::asr::validate(opts, &self.caps)?;
         if opts.hints.len() > MAX_HINTS {
             return Err(SpeechError::InvalidInput(format!(
                 "at most {MAX_HINTS} hints are accepted, got {}",
@@ -269,11 +254,7 @@ impl AsrBackend for GeminiLiveTranscribe {
             .clone()
             .or_else(|| self.config.language.clone());
         let session = Session {
-            state: LiveState::new(
-                self.config.activity_lag,
-                self.config.finish_quiet,
-                self.config.idle_limit,
-            ),
+            state: LiveState::new(self.config.finish_quiet, self.config.idle_limit),
             events: sink,
         };
         let conn = connect(
@@ -355,7 +336,7 @@ impl Handler for Session {
             match event {
                 Event::Error(error) => return Err(error),
                 other => {
-                    self.events.send_all(self.state.try_on_event(other)?);
+                    self.events.send_all(self.state.on_event(other));
                 }
             }
         }
@@ -414,9 +395,6 @@ impl LiveStream {
                 if !session.state.settled(Instant::now()) {
                     return false;
                 }
-                session
-                    .events
-                    .send_all(session.state.close_eligible_empty());
                 session.state.close();
                 true
             })? {
@@ -426,11 +404,7 @@ impl LiveStream {
                 return Err(SpeechError::backend(
                     BACKEND,
                     true,
-                    if self.conn.with(|session| session.state.ambiguity_pending()) {
-                        "ambiguous overlapping speech: unresolved intervals"
-                    } else {
-                        "the server did not finalize the speech in time"
-                    },
+                    "the server did not finalize the input transcript in time",
                 ));
             };
             let _ = self
@@ -460,13 +434,20 @@ impl LiveStream {
             }
             (ended, session.state.frames())
         })?;
-        if already_ended || frames == 0 {
-            // A clean idle close, or no submitted audio, has nothing to flush.
+        let sealed = if already_ended || frames == 0 {
+            // A clean idle close or an empty input normally needs no flush.
+            // Still do not hide an unexpected pending hypothesis.
             self.conn.seal_if(|session| {
+                if session.state.has_pending() {
+                    return false;
+                }
                 session.state.close();
                 true
-            })?;
+            })?
         } else {
+            false
+        };
+        if !sealed {
             self.conn
                 .send_json_then(&protocol::audio_stream_end(), timeout, |session| {
                     session.state.end_sent();
@@ -554,8 +535,7 @@ impl AsrStream for LiveStream {
                 &protocol::audio_message(chunk),
                 self.config.timeout,
                 |session| {
-                    let events = session.state.sent(chunk.len());
-                    session.events.send_all(events);
+                    session.state.sent(chunk.len());
                 },
             )?;
             // The transport send itself may block. Do not follow a late

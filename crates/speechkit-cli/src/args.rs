@@ -96,7 +96,7 @@ pub enum BackendKind {
     Dashscope,
     /// Gemini batch transcription over the Interactions API.
     Gemini,
-    /// Gemini live transcription over WebSocket.
+    /// Gemini continuous live transcription (approximate times; no turns or endpointing).
     GeminiLive,
 }
 

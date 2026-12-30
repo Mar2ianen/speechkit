@@ -103,6 +103,27 @@ fn steps_response_transcribes_a_session() {
 }
 
 #[test]
+fn completed_stateless_interaction_without_output_is_silence() {
+    let server = Server::start();
+    server.mount(
+        interactions().respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"object":"interaction","status":"completed",
+            "model":"gemini-transcribe-1","usage":{"total_input_tokens":9}}),
+        )),
+    );
+    let config =
+        GeminiTranscribeConfig::new("gemini-transcribe-1", key()).with_endpoint(server.url());
+    let engine = AsrEngine::new(backend(config));
+    let session = engine
+        .start(SampleRate::HZ_16000, opts(), secs(10))
+        .unwrap();
+    session.push(tone(16_000), secs(10)).unwrap();
+    let transcript = session.finish(secs(30)).unwrap();
+    assert!(transcript.segments.is_empty());
+    assert_eq!(transcript.duration, Duration::from_secs(1));
+}
+
+#[test]
 fn output_text_and_silence() {
     let server = Server::start();
     server.mount(

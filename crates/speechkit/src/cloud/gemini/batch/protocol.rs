@@ -75,7 +75,7 @@ pub(crate) fn request_body(
 /// # Errors
 ///
 /// A non-retryable backend error if the body is not JSON, reports a
-/// failure, or carries neither field.
+/// failure, or lacks output without a valid completed, empty interaction.
 pub(crate) fn parse_text(body: &[u8]) -> Result<String, SpeechError> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| protocol("the response is not valid JSON"))?;
@@ -91,6 +91,12 @@ pub(crate) fn parse_text(body: &[u8]) -> Result<String, SpeechError> {
         return Ok(text.trim().to_owned());
     }
     let Some(steps) = value["steps"].as_array() else {
+        // Stateless speech-free requests can complete with no output fields
+        // at all (observed against the real service). Do not equate arbitrary
+        // missing/malformed output with silence or discard positive output.
+        if completed_without_output(&value) {
+            return Ok(String::new());
+        }
         return Err(protocol("the response has no text"));
     };
     let mut parts = Vec::new();
@@ -98,6 +104,41 @@ pub(crate) fn parse_text(body: &[u8]) -> Result<String, SpeechError> {
         collect_text(&step["content"], &mut parts);
     }
     Ok(parts.join("\n"))
+}
+
+fn completed_without_output(value: &Value) -> bool {
+    value["object"].as_str() == Some("interaction")
+        && value["status"].as_str() == Some("completed")
+        && value["model"]
+            .as_str()
+            .is_some_and(|model| !model.trim().is_empty())
+        && value["usage"].as_object().is_some_and(|usage| {
+            let Some(input) = usage.get("total_input_tokens").and_then(Value::as_u64) else {
+                return false;
+            };
+            ["total_output_tokens", "total_thought_tokens"]
+                .iter()
+                .all(|field| {
+                    usage
+                        .get(*field)
+                        .is_none_or(|tokens| tokens.as_u64() == Some(0))
+                })
+                && usage
+                    .get("total_tokens")
+                    .is_none_or(|tokens| tokens.as_u64() == Some(input))
+        })
+        && [
+            "steps",
+            "output_text",
+            "outputs",
+            "output",
+            "response",
+            "interaction",
+            "transcript",
+            "transcription",
+        ]
+        .iter()
+        .all(|field| value.get(field).is_none())
 }
 
 fn collect_text(value: &Value, parts: &mut Vec<String>) {
@@ -195,6 +236,91 @@ mod tests {
     fn silence_is_an_empty_transcript() {
         assert_eq!(parse_text(br#"{"output_text":"  "}"#).unwrap(), "");
         assert_eq!(parse_text(br#"{"steps":[]}"#).unwrap(), "");
+    }
+
+    #[test]
+    fn completed_stateless_interaction_without_output_is_silence() {
+        // Real service returns a completed interaction envelope without steps
+        // or output_text for some speech-free audio. The ID is omitted for
+        // store:false. The usage field can omit zero-valued counters.
+        for usage in [
+            json!({"total_input_tokens": 9}),
+            json!({"total_input_tokens": 9, "total_output_tokens": 0, "total_tokens": 9}),
+        ] {
+            let response = json!({"object": "interaction", "status": "completed",
+                "model": "gemini-transcribe-1", "usage": usage});
+            assert_eq!(
+                parse_text(&serde_json::to_vec(&response).unwrap()).unwrap(),
+                ""
+            );
+        }
+        // An omitted output is not enough by itself: reject incomplete or
+        // malformed envelopes and positive output counts with missing payload.
+        let envelope = json!({"object": "interaction", "status": "completed",
+            "model": "gemini-transcribe-1", "usage": {"total_input_tokens":9}});
+        for (field, bad) in [
+            ("object", json!("other")),
+            ("status", json!("incomplete")),
+            ("status", json!("failed")),
+            ("model", json!("")),
+            ("model", json!("  ")),
+            ("model", Value::Null),
+            ("usage", Value::Null),
+            ("usage", json!({})),
+            ("usage", json!({"unknown_counter": 0})),
+            ("usage", json!({"total_input_tokens": -1})),
+            (
+                "usage",
+                json!({"total_input_tokens": 9, "total_output_tokens": 1}),
+            ),
+            (
+                "usage",
+                json!({"total_input_tokens": 9, "total_output_tokens": "0"}),
+            ),
+            (
+                "usage",
+                json!({"total_input_tokens": 9, "total_thought_tokens": 1}),
+            ),
+            (
+                "usage",
+                json!({"total_input_tokens": 9, "total_tokens": 10}),
+            ),
+            ("steps", Value::Null),
+            ("steps", json!({})),
+            ("output_text", Value::Null),
+            ("outputs", json!([{"type":"text","text":"unexpected"}])),
+            ("response", json!({"text":"unexpected"})),
+            ("output", json!({"text":"unexpected"})),
+            ("interaction", json!({"steps":[]})),
+            ("transcript", json!("unexpected")),
+            ("transcription", json!({"text":"unexpected"})),
+            ("error", json!({"code":400})),
+        ] {
+            let mut response = envelope.clone();
+            response[field] = bad;
+            assert!(
+                parse_text(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "{field}"
+            );
+        }
+        // A normal text-bearing response continues through the old path,
+        // even with a nonzero output count.
+        let mut with_words = envelope.clone();
+        with_words["usage"]["total_output_tokens"] = json!(2);
+        with_words["steps"] =
+            json!([{"type":"model_output","content":[{"type":"text","text":"hello"}]}]);
+        assert_eq!(
+            parse_text(&serde_json::to_vec(&with_words).unwrap()).unwrap(),
+            "hello"
+        );
+        for field in ["object", "status", "model", "usage"] {
+            let mut response = envelope.clone();
+            response.as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_text(&serde_json::to_vec(&response).unwrap()).is_err(),
+                "missing {field}"
+            );
+        }
     }
 
     #[test]

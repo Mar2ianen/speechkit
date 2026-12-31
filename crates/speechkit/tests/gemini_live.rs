@@ -72,8 +72,20 @@ enum Mode {
     /// Record the actual wire bytes across a lifetime rotation. The second
     /// connection either finalizes its own audio or stays completely silent.
     RotationAudio {
-        second_final: bool,
+        second_final: Option<&'static str>,
+        go_away: bool,
+        terminal: RotationTerminal,
+        second_warning: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+enum RotationTerminal {
+    Quiet,
+    Delayed,
+    PeerClose(u16),
+    IdleClose,
+    ServiceError(u16),
 }
 
 #[derive(Clone, Copy)]
@@ -160,10 +172,18 @@ async fn serve_session(
     let mut rotation_connection = None;
     loop {
         let next = if !finishing
-            && matches!(
+            && (matches!(
                 mode,
                 Mode::IdleClose | Mode::IdleCloseCode(_) | Mode::IdleDrop
-            ) {
+            ) || (rotation_connection == Some(1)
+                && frames > 0
+                && matches!(
+                    mode,
+                    Mode::RotationAudio {
+                        terminal: RotationTerminal::IdleClose,
+                        ..
+                    }
+                ))) {
             if let Ok(next) = tokio::time::timeout(Duration::from_millis(400), ws.next()).await {
                 next
             } else {
@@ -224,7 +244,18 @@ async fn serve_session(
                     .await;
                 return;
             }
-            replies.push(json!({"setupComplete": {}}));
+            let mut setup_reply = json!({"setupComplete": {}});
+            if matches!(
+                mode,
+                Mode::RotationAudio {
+                    second_warning: true,
+                    ..
+                }
+            ) && rotation_connection == Some(1)
+            {
+                setup_reply["goAway"] = json!({"timeLeft":"5s"});
+            }
+            replies.push(setup_reply);
         } else if let Some(audio) = request["realtimeInput"]["audio"].as_object() {
             match mode {
                 Mode::Fail => {
@@ -259,7 +290,11 @@ async fn serve_session(
                 observed.lock().unwrap().rotation_wire[connection]
                     .push(WireObservation::Audio(pcm));
                 if connection == 0 && frames == 1_600 {
-                    replies.push(final_reply("First marker."));
+                    let mut first = final_reply("First marker.");
+                    if matches!(mode, Mode::RotationAudio { go_away: true, .. }) {
+                        first["goAway"] = json!({"timeLeft":"5s"});
+                    }
+                    replies.push(first);
                 }
                 if !send(&mut ws, replies).await {
                     return;
@@ -440,11 +475,40 @@ async fn serve_session(
         } else if request["realtimeInput"]["audioStreamEnd"].as_bool() == Some(true) {
             finishing = true;
             observed.lock().unwrap().end.push(Instant::now());
-            if let Mode::RotationAudio { second_final } = mode {
+            if let Mode::RotationAudio {
+                second_final,
+                terminal,
+                ..
+            } = mode
+            {
                 let connection = rotation_connection.unwrap();
                 observed.lock().unwrap().rotation_wire[connection].push(WireObservation::End);
-                if connection == 1 && second_final {
-                    replies.push(final_reply("Second marker."));
+                if connection == 1 {
+                    match terminal {
+                        RotationTerminal::Quiet | RotationTerminal::IdleClose => {}
+                        RotationTerminal::Delayed => {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        RotationTerminal::PeerClose(code) => {
+                            let _ = ws
+                                .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: code.into(),
+                                    reason: "fixture".into(),
+                                }))
+                                .await;
+                            return;
+                        }
+                        RotationTerminal::ServiceError(code) => {
+                            replies.push(json!({"error":{"code":code,"status":if code==429{"RESOURCE_EXHAUSTED"}else{"INVALID_ARGUMENT"}}}));
+                            if !send(&mut ws, replies).await {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(text) = second_final {
+                        replies.push(final_reply(text));
+                    }
                 }
                 if !send(&mut ws, replies).await {
                     return;
@@ -1191,7 +1255,7 @@ fn rotation_samples(pcm: &[i16]) -> Vec<f32> {
         .collect()
 }
 
-fn assert_rotation_wire(observed: &Observations, first: &[i16], second: &[i16]) {
+fn assert_rotation_wire(observed: &Observations, first: &[i16], second: &[i16], go_away: bool) {
     assert_eq!(observed.setups, 2);
     assert_eq!(observed.end.len(), 2);
     assert_eq!(observed.rotation_wire.len(), 2);
@@ -1204,15 +1268,15 @@ fn assert_rotation_wire(observed: &Observations, first: &[i16], second: &[i16]) 
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        first_wire.as_slice(),
-        [
-            WireObservation::Setup(setup.clone()),
-            WireObservation::Audio(first.to_vec()),
-            WireObservation::Audio(vec![0; 1_600]),
-            WireObservation::End,
-        ]
-    );
+    let mut expected_first = vec![
+        WireObservation::Setup(setup.clone()),
+        WireObservation::Audio(first.to_vec()),
+    ];
+    if !go_away {
+        expected_first.push(WireObservation::Audio(vec![0; 1600]));
+    }
+    expected_first.push(WireObservation::End);
+    assert_eq!(first_wire, &expected_first);
     assert_eq!(
         second_wire.as_slice(),
         [
@@ -1223,8 +1287,77 @@ fn assert_rotation_wire(observed: &Observations, first: &[i16], second: &[i16]) 
     );
 }
 
-fn check_rotation_wire(second_final: bool) {
-    let server = server(Mode::RotationAudio { second_final });
+fn assert_rotation_failure(f: &speechkit::asr::AsrFailure, terminal: RotationTerminal) {
+    let expected_retryable = !matches!(terminal, RotationTerminal::ServiceError(400));
+    assert!(
+        matches!(&f.error,SpeechError::Backend{backend,retryable,..} if backend=="gemini-live"&&*retryable==expected_retryable)
+    );
+    let detail = std::error::Error::source(&f.error).unwrap().to_string();
+    let expected = match terminal {
+        RotationTerminal::PeerClose(code) | RotationTerminal::ServiceError(code) => {
+            format!("code {code}")
+        }
+        _ => "transcription continuity is unconfirmed".into(),
+    };
+    assert!(
+        detail.contains(&expected),
+        "unexpected terminal error: {detail}"
+    );
+}
+
+fn check_rotation_terminal(
+    result: speechkit::asr::AsrResult,
+    updates: &mut AsrUpdates,
+    observed: &mut Vec<AsrUpdate>,
+    expect_success: bool,
+    terminal: RotationTerminal,
+) -> speechkit::asr::Transcript {
+    assert_eq!(
+        result.is_ok(),
+        expect_success,
+        "unexpected finish classification"
+    );
+    let transcript = match result {
+        Ok(t) => t,
+        Err(f) => {
+            assert_rotation_failure(&f, terminal);
+            f.confirmed
+        }
+    };
+    loop {
+        let event = updates.recv(secs(3)).unwrap();
+        if let AsrUpdate::Closed(result) = event {
+            match result {
+                Ok(t) => {
+                    assert!(expect_success);
+                    assert_eq!(t, transcript);
+                }
+                Err(f) => {
+                    assert!(!expect_success);
+                    assert_rotation_failure(&f, terminal);
+                    assert_eq!(f.confirmed, transcript);
+                }
+            }
+            break;
+        }
+        observed.push(event);
+    }
+    transcript
+}
+
+fn check_rotation_wire(
+    second_final: Option<&'static str>,
+    go_away: bool,
+    nonzero: bool,
+    expect_success: bool,
+    terminal: RotationTerminal,
+) {
+    let server = server(Mode::RotationAudio {
+        second_final,
+        go_away,
+        terminal,
+        second_warning: false,
+    });
     // Leave scheduling headroom before the first wire barrier on loaded CI.
     let lifetime = Duration::from_secs(2);
     let backend = GeminiLiveTranscribe::new(
@@ -1242,34 +1375,38 @@ fn check_rotation_wire(second_final: bool) {
     let mut updates = session.updates();
     let mut observed = Vec::new();
     let first = rotation_marker(true);
-    let second = rotation_marker(false);
+    let second = if nonzero {
+        rotation_marker(false)
+    } else {
+        vec![0; 1600]
+    };
     session.push(rotation_samples(&first), secs(3)).unwrap();
     wait_for_transcript_update(&mut updates, &mut observed, true);
-    session.push(vec![0.0; 1_600], secs(3)).unwrap();
-    assert!(eventually(Duration::from_secs(1), || {
-        server
-            .observed
-            .lock()
-            .unwrap()
-            .rotation_wire
-            .first()
-            .is_some_and(|wire| wire.len() == 3)
-    }));
-    // The wire barrier proves the first marker AND the following silence
-    // arrived before the wait. Waiting one entire configured lifetime from
-    // that barrier guarantees a due rotation before the next audio block.
-    // No application event, goAway, or artificial VAD triggers this rotation.
-    std::thread::sleep(lifetime);
-    session.push(rotation_samples(&second), secs(3)).unwrap();
-    let transcript = session.finish(secs(3)).unwrap();
-    loop {
-        let event = updates.recv(secs(3)).unwrap();
-        if let AsrUpdate::Closed(result) = event {
-            assert_eq!(result.unwrap(), transcript);
-            break;
-        }
-        observed.push(event);
+    if !go_away {
+        session.push(vec![0.0; 1_600], secs(3)).unwrap();
+        assert!(eventually(Duration::from_secs(1), || {
+            server
+                .observed
+                .lock()
+                .unwrap()
+                .rotation_wire
+                .first()
+                .is_some_and(|wire| wire.len() == 3)
+        }));
+        // The wire barrier proves the first marker AND the following silence
+        // arrived before the wait. Waiting one entire configured lifetime from
+        // that barrier guarantees a due rotation before the next audio block.
+        // No application event, goAway, or artificial VAD triggers this rotation.
+        std::thread::sleep(lifetime);
     }
+    session.push(rotation_samples(&second), secs(3)).unwrap();
+    let transcript = check_rotation_terminal(
+        session.finish(secs(3)),
+        &mut updates,
+        &mut observed,
+        expect_success,
+        terminal,
+    );
     assert!(observed.iter().all(|e| matches!(e, AsrUpdate::Segment(_))));
     let committed: Vec<_> = observed
         .into_iter()
@@ -1279,36 +1416,291 @@ fn check_rotation_wire(second_final: bool) {
         })
         .collect();
     assert_eq!(committed, transcript.segments);
-    assert_eq!(transcript.duration, Duration::from_millis(300));
-    assert_eq!(committed.len(), if second_final { 2 } else { 1 });
+    if expect_success {
+        assert_eq!(
+            transcript.duration,
+            Duration::from_millis(if go_away { 200 } else { 300 })
+        );
+    }
+    let marker_expected = second_final.is_some_and(|x| !x.is_empty());
+    assert_eq!(committed.len(), if marker_expected { 2 } else { 1 });
     assert_eq!(committed[0].utterance.0, 0);
     assert_eq!(committed[0].text, "First marker.");
     assert_eq!(committed[0].start, Duration::ZERO);
     assert_eq!(committed[0].end, Duration::from_millis(100));
-    if second_final {
+    if marker_expected {
         assert_eq!(committed[1].utterance.0, 1);
         assert_eq!(committed[1].text, "Second marker.");
         assert_eq!(committed[1].start, Duration::from_millis(100));
-        assert_eq!(committed[1].end, Duration::from_millis(300));
+        assert_eq!(
+            committed[1].end,
+            Duration::from_millis(if go_away { 200 } else { 300 })
+        );
     }
     assert!(eventually(Duration::from_secs(1), || server
         .closed
         .load(Ordering::SeqCst)
         == 2));
-    assert_rotation_wire(&server.observed.lock().unwrap(), &first, &second);
+    assert_rotation_wire(&server.observed.lock().unwrap(), &first, &second, go_away);
 }
 
 #[test]
 fn lifetime_rotation_preserves_exact_pcm_and_final_history() {
-    check_rotation_wire(true);
+    check_rotation_wire(
+        Some("Second marker."),
+        false,
+        true,
+        true,
+        RotationTerminal::Quiet,
+    );
 }
 
 #[test]
 fn lifetime_rotation_with_no_provider_reply_preserves_only_confirmed_history() {
-    // The same exact second-connection audio reaches our local mock but
-    // the mock sends no transcript. Quiet finish is an observation heuristic,
-    // not proof of provider transcription. No new text may be invented.
-    check_rotation_wire(false);
+    check_rotation_wire(None, false, true, false, RotationTerminal::Quiet);
+}
+
+#[test]
+fn goaway_rotation_without_final_is_retryable_and_keeps_history() {
+    check_rotation_wire(None, true, true, false, RotationTerminal::Quiet);
+}
+#[test]
+fn goaway_rotation_with_final_is_successful() {
+    check_rotation_wire(
+        Some("Second marker."),
+        true,
+        true,
+        true,
+        RotationTerminal::Quiet,
+    );
+}
+#[test]
+fn resumed_pcm_silence_without_final_is_successful() {
+    check_rotation_wire(None, true, false, true, RotationTerminal::Quiet);
+}
+#[test]
+fn explicit_empty_final_is_a_receipt_even_on_resumed_nonzero_pcm() {
+    check_rotation_wire(Some(""), true, true, true, RotationTerminal::Quiet);
+}
+
+#[test]
+fn resumed_terminal_close_and_service_error_precedence() {
+    for terminal in [
+        RotationTerminal::PeerClose(1000),
+        RotationTerminal::PeerClose(1011),
+        RotationTerminal::ServiceError(429),
+        RotationTerminal::ServiceError(400),
+    ] {
+        check_rotation_wire(None, true, true, false, terminal);
+    }
+}
+#[test]
+fn replacement_late_final_after_quiet_before_deadline_is_retained() {
+    check_rotation_wire(
+        Some("Second marker."),
+        true,
+        true,
+        true,
+        RotationTerminal::Delayed,
+    );
+}
+#[test]
+fn replacement_with_no_final_fails_before_another_connection_and_retains_history() {
+    let server = server(Mode::RotationAudio {
+        second_final: None,
+        go_away: true,
+        terminal: RotationTerminal::Quiet,
+        second_warning: true,
+    });
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_timeout(Duration::from_millis(400))
+            .with_finish_quiet(Duration::from_millis(30)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(3))
+        .unwrap();
+    let mut updates = session.updates();
+    let mut observed = Vec::new();
+    session
+        .push(rotation_samples(&rotation_marker(true)), secs(3))
+        .unwrap();
+    wait_for_transcript_update(&mut updates, &mut observed, true);
+    session
+        .push(rotation_samples(&rotation_marker(false)), secs(3))
+        .unwrap();
+    assert!(eventually(Duration::from_secs(2), || server
+        .observed
+        .lock()
+        .unwrap()
+        .rotation_wire
+        .get(1)
+        .is_some_and(|x| x.len() == 2)));
+    let _ = session.push(tone(1600), secs(3));
+    let result = session.finish(secs(3)).unwrap_err();
+    assert!(result.error.retryable());
+    assert!(
+        std::error::Error::source(&result.error)
+            .unwrap()
+            .to_string()
+            .contains("transcription continuity is unconfirmed")
+    );
+    assert_eq!(result.confirmed.segments.len(), 1);
+    assert_eq!(result.confirmed.segments[0].text, "First marker.");
+    assert_eq!(server.observed.lock().unwrap().setups, 2);
+    assert!(eventually(Duration::from_secs(2), || server
+        .closed
+        .load(Ordering::SeqCst)
+        == 2));
+}
+#[test]
+fn accepted_idle_close_does_not_hide_unconfirmed_replacement() {
+    let server = server(Mode::RotationAudio {
+        second_final: None,
+        go_away: true,
+        terminal: RotationTerminal::IdleClose,
+        second_warning: false,
+    });
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_idle_limit(Duration::from_millis(100))
+            .with_timeout(Duration::from_secs(1))
+            .with_finish_quiet(Duration::from_millis(30)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(3))
+        .unwrap();
+    let mut updates = session.updates();
+    let mut seen = Vec::new();
+    session
+        .push(rotation_samples(&rotation_marker(true)), secs(3))
+        .unwrap();
+    wait_for_transcript_update(&mut updates, &mut seen, true);
+    session
+        .push(rotation_samples(&rotation_marker(false)), secs(3))
+        .unwrap();
+    assert!(eventually(Duration::from_secs(2), || server
+        .closed
+        .load(Ordering::SeqCst)
+        == 2));
+    let result = session.finish(secs(3)).unwrap_err();
+    assert!(result.error.retryable());
+    assert!(
+        std::error::Error::source(&result.error)
+            .unwrap()
+            .to_string()
+            .contains("transcription continuity is unconfirmed")
+    );
+    assert_eq!(result.confirmed.segments.len(), 1);
+    assert_eq!(server.observed.lock().unwrap().setups, 2);
+}
+#[test]
+fn multiple_successful_connections_before_missing_final_keep_both_segments() {
+    let server = server(Mode::RotationAudio {
+        second_final: Some("Second marker."),
+        go_away: true,
+        terminal: RotationTerminal::Quiet,
+        second_warning: true,
+    });
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_timeout(Duration::from_millis(500))
+            .with_finish_quiet(Duration::from_millis(30)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(3))
+        .unwrap();
+    let mut updates = session.updates();
+    let mut seen = Vec::new();
+    session
+        .push(rotation_samples(&rotation_marker(true)), secs(3))
+        .unwrap();
+    wait_for_transcript_update(&mut updates, &mut seen, true);
+    session
+        .push(rotation_samples(&rotation_marker(false)), secs(3))
+        .unwrap();
+    assert!(eventually(Duration::from_secs(2), || server
+        .observed
+        .lock()
+        .unwrap()
+        .rotation_wire
+        .get(1)
+        .is_some_and(|x| x.len() == 2)));
+    session.push(tone(1600), secs(3)).unwrap();
+    let result = session.finish(secs(3)).unwrap_err();
+    assert!(result.error.retryable());
+    assert!(
+        std::error::Error::source(&result.error)
+            .unwrap()
+            .to_string()
+            .contains("transcription continuity is unconfirmed")
+    );
+    assert_eq!(
+        result
+            .confirmed
+            .segments
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First marker.", "Second marker."]
+    );
+    assert_eq!(server.observed.lock().unwrap().setups, 3);
+}
+
+#[test]
+fn caller_deadline_precedes_long_missing_receipt_wait() {
+    let server = server(Mode::RotationAudio {
+        second_final: None,
+        go_away: true,
+        terminal: RotationTerminal::Quiet,
+        second_warning: false,
+    });
+    let backend = GeminiLiveTranscribe::new(
+        config(&server.url)
+            .with_timeout(Duration::from_secs(1))
+            .with_finish_quiet(Duration::from_millis(30)),
+        CloudRuntime::owned(1).unwrap(),
+    )
+    .unwrap();
+    let engine = AsrEngine::new(backend);
+    let session = engine
+        .start(speechkit::SampleRate::HZ_16000, options(), secs(3))
+        .unwrap();
+    let mut updates = session.updates();
+    let mut observed = Vec::new();
+    session
+        .push(rotation_samples(&rotation_marker(true)), secs(3))
+        .unwrap();
+    wait_for_transcript_update(&mut updates, &mut observed, true);
+    session
+        .push(rotation_samples(&rotation_marker(false)), secs(3))
+        .unwrap();
+    assert!(eventually(Duration::from_secs(2), || server
+        .observed
+        .lock()
+        .unwrap()
+        .rotation_wire
+        .get(1)
+        .is_some_and(|x| x.len() == 2)));
+    let result = session.finish(Duration::from_millis(100)).unwrap_err();
+    assert!(matches!(result.error, SpeechError::DeadlineExceeded));
+    assert_eq!(result.confirmed.segments.len(), 1);
+    assert!(eventually(Duration::from_secs(3), || engine
+        .active_sessions()
+        == 0));
+    assert!(eventually(Duration::from_secs(2), || server
+        .closed
+        .load(Ordering::SeqCst)
+        == 2));
 }
 
 #[test]

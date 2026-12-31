@@ -20,8 +20,9 @@ use crate::cloud::{
     ws::{Handler, Incoming, Pushed, SocketEnd, Ws, check_session},
 };
 
-/// How long the service keeps one connection.
-const CONNECTION_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Local connection budget. The service has warned at nine minutes of
+/// its ten-minute limit; leave a full minute for a proactive fresh setup.
+const CONNECTION_LIMIT: Duration = Duration::from_secs(9 * 60);
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 /// Bound audio messages and pace even callers feeding files in large chunks.
 const AUDIO_CHUNK_FRAMES: usize = 1_600;
@@ -43,9 +44,6 @@ pub struct GeminiLiveTranscribeConfig {
     /// The default language, overridden by a session's language. A
     /// BCP-47 code such as `ru-RU`; none means automatic detection.
     pub language: Option<String>,
-    /// Retained for source compatibility; Live no longer reports public
-    /// speech activity, and this value has no effect.
-    pub activity_lag: Duration,
     /// The limit for connecting and for each wait on the service.
     /// Default: 30 s.
     pub timeout: Duration,
@@ -56,7 +54,7 @@ pub struct GeminiLiveTranscribeConfig {
     /// How long the service keeps an idle connection. Default: 120 seconds.
     #[doc(hidden)]
     pub idle_limit: Duration,
-    /// How long the service keeps one connection. Default: 10 minutes.
+    /// Local connection budget. Default: 9 minutes (service limit: 10).
     #[doc(hidden)]
     pub connection_limit: Duration,
 }
@@ -72,7 +70,6 @@ impl GeminiLiveTranscribeConfig {
             model: model.into(),
             api_key: api_key.into(),
             language: None,
-            activity_lag: Duration::from_secs(1),
             timeout: Duration::from_secs(30),
             connection_limit: CONNECTION_LIMIT,
             finish_quiet: FINISH_QUIET,
@@ -91,14 +88,6 @@ impl GeminiLiveTranscribeConfig {
     #[must_use]
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
         self.language = Some(language.into());
-        self
-    }
-
-    /// Retained for source compatibility; Live does not expose activity,
-    /// so the configured lag has no effect.
-    #[must_use]
-    pub fn with_activity_lag(mut self, lag: Duration) -> Self {
-        self.activity_lag = lag;
         self
     }
 
@@ -125,7 +114,7 @@ impl GeminiLiveTranscribeConfig {
         self
     }
 
-    /// Sets how long the service keeps one connection, for tests of the
+    /// Sets the local connection budget, for tests of the
     /// reconnect. Not covered by semver.
     #[doc(hidden)]
     #[must_use]
@@ -142,7 +131,6 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key)
             .field("language", &self.language)
-            .field("activity_lag", &self.activity_lag)
             .field("timeout", &self.timeout)
             .field("connection_limit", &self.connection_limit)
             .field("finish_quiet", &self.finish_quiet)
@@ -169,14 +157,22 @@ impl std::fmt::Debug for GeminiLiveTranscribeConfig {
 /// bounded reconnect catch-up is at most 1.25x realtime. Its tolerance has
 /// not been verified against a real endpoint.
 ///
-/// The service keeps a connection for ten minutes. The stream rotates on a
-/// warning or at the first advisory VAD pause after nine tenths of the limit
-/// (forced after 59/60); VAD is used only for rotation and idle recovery.
+/// The service keeps a connection for ten minutes. The default local
+/// budget is nine minutes, so planned rotation precedes the observed
+/// service warning. The stream rotates on a warning or at the first
+/// advisory VAD pause after nine tenths of the local budget (forced after
+/// 59/60); VAD is used only for rotation and idle recovery.
 /// The old connection is wound down first. IDs and audio offsets continue
 /// across connections. Finishing waits a configurable quiet interval after
 /// end-of-audio; this is not a session-wide service acknowledgement. An
 /// unresolved nonempty interim fails rather than becoming an empty or
-/// fabricated segment. Unusually late unseen finals remain possible.
+/// fabricated segment. After reconnect, if nonzero PCM is sent but no
+/// subsequent input final is observed, finishing fails with a retryable
+/// error and preserves confirmed history. This verifies at least one receipt
+/// after nonzero audio on a replacement, not every later sample. Nonzero PCM is not speech
+/// detection; even noise may trigger this conservative check. An input
+/// final and quiet interval are not an acknowledgement of every sample.
+/// Unusually late unseen finals remain possible.
 #[derive(Clone)]
 pub struct GeminiLiveTranscribe {
     config: Arc<GeminiLiveTranscribeConfig>,
@@ -387,26 +383,33 @@ impl LiveStream {
             })
     }
 
-    /// Atomically settle and seal while no reader event can interleave.
+    /// Atomically decide successful or timed-out terminal outcome and seal
+    /// under the existing reader lock. Recorded reader errors take priority.
     fn wait_settled(&self, timeout: Duration) -> Result<(), SpeechError> {
         let deadline = crate::speech::deadline::instant_after(Instant::now(), timeout);
         loop {
+            let mut outcome = None;
             if self.conn.seal_if(|session| {
-                if !session.state.settled(Instant::now()) {
+                let Some(result) = finish_decision(&session.state, Instant::now(), deadline) else {
                     return false;
-                }
+                };
                 session.state.close();
+                outcome = Some(result);
                 true
             })? {
-                return Ok(());
+                // The predicate stores exactly one outcome before returning true.
+                return outcome.unwrap_or_else(|| {
+                    Err(SpeechError::backend(
+                        BACKEND,
+                        true,
+                        "the finalization outcome was unavailable",
+                    ))
+                });
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(SpeechError::backend(
-                    BACKEND,
-                    true,
-                    "the server did not finalize the input transcript in time",
-                ));
-            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                continue;
+            }
             let _ = self
                 .conn
                 .wait(left.min(Duration::from_millis(100)), |session| {
@@ -428,6 +431,18 @@ impl LiveStream {
     fn wind_down(&mut self) -> Result<(), SpeechError> {
         self.pace();
         let timeout = self.config.timeout;
+        let result = self.finalize_current(timeout);
+        if result.is_err() {
+            self.conn.stop_reader();
+            self.conn.close(timeout.min(Duration::from_secs(1)));
+        } else {
+            self.conn.close(timeout);
+            self.conn.stop_reader();
+        }
+        result
+    }
+
+    fn finalize_current(&mut self, timeout: Duration) -> Result<(), SpeechError> {
         let (already_ended, frames) = self.conn.update(|session, ended| {
             if !ended {
                 session.state.begin_finish();
@@ -457,8 +472,12 @@ impl LiveStream {
             // intrinsically incompatible with the finishing heuristic.
             self.wait_settled(timeout.saturating_add(self.config.finish_quiet))?;
         }
-        self.conn.close(timeout);
-        self.conn.stop_reader();
+        let unconfirmed = self
+            .conn
+            .with(|session| session.state.needs_replacement_final());
+        if unconfirmed {
+            return Err(unconfirmed_replacement());
+        }
         Ok(())
     }
 
@@ -486,6 +505,36 @@ impl LiveStream {
             .min(MAX_CATCH_UP);
         Ok(())
     }
+}
+
+// Evaluated inside the reader sealing lock by wait_settled; the clock and
+// all input receipts belong to the same terminal decision.
+fn finish_decision(
+    state: &LiveState,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Result<(), SpeechError>> {
+    if state.settled(now) {
+        Some(Ok(()))
+    } else if now < deadline {
+        None
+    } else if state.needs_replacement_final() {
+        Some(Err(unconfirmed_replacement()))
+    } else {
+        Some(Err(SpeechError::backend(
+            BACKEND,
+            true,
+            "the server did not finalize the input transcript in time",
+        )))
+    }
+}
+
+fn unconfirmed_replacement() -> SpeechError {
+    SpeechError::backend(
+        BACKEND,
+        true,
+        "transcription continuity is unconfirmed: nonzero PCM was sent on the replacement connection without a subsequent input final",
+    )
 }
 
 fn rotation_due(age: Duration, limit: Duration, speaking: bool) -> bool {
@@ -531,13 +580,11 @@ impl AsrStream for LiveStream {
             let duration = SampleRate::HZ_16000.duration_of(chunk.len() as u64);
             let now = Instant::now();
             let next = next_audio_deadline(self.next_audio_at, now, duration, &mut self.catch_up);
-            self.conn.send_json_then(
-                &protocol::audio_message(chunk),
-                self.config.timeout,
-                |session| {
-                    session.state.sent(chunk.len());
-                },
-            )?;
+            let (message, nonzero_pcm) = protocol::audio_message(chunk);
+            self.conn
+                .send_json_then(&message, self.config.timeout, |session| {
+                    session.state.sent(chunk.len(), nonzero_pcm);
+                })?;
             // The transport send itself may block. Do not follow a late
             // send with an immediate burst; preserve the minimum spacing
             // measured from completion as well as cumulative audio time.
@@ -575,6 +622,79 @@ mod tests {
                 "age={age} speaking={speaking}"
             );
         }
+    }
+
+    #[test]
+    fn finish_decision_observes_receipts_at_the_exact_deadline() {
+        let quiet = Duration::from_secs(3);
+        let mut previous = LiveState::new(quiet, Duration::from_secs(120));
+        previous.sent(1600, true);
+        let mut resumed = previous.continued();
+        resumed.sent(1600, true);
+        resumed.begin_finish();
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(10);
+        assert!(
+            finish_decision(
+                &resumed,
+                deadline.checked_sub(Duration::from_millis(1)).unwrap(),
+                deadline
+            )
+            .is_none()
+        );
+        let failure = finish_decision(&resumed, deadline, deadline)
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            std::error::Error::source(&failure)
+                .unwrap()
+                .to_string()
+                .contains("transcription continuity is unconfirmed")
+        );
+        resumed.on_event(Event::Final("words".into()));
+        let final_at = Instant::now();
+        assert!(finish_decision(&resumed, final_at, deadline).is_none());
+        assert!(
+            finish_decision(&resumed, deadline, deadline)
+                .unwrap()
+                .is_ok()
+        );
+        // A final received just before a tighter deadline cannot silently
+        // skip the required quiet observation interval.
+        let tight = final_at + Duration::from_millis(1);
+        let err = finish_decision(&resumed, tight, tight)
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .to_string()
+                .contains("did not finalize")
+        );
+    }
+
+    #[test]
+    fn default_planned_rotation_precedes_observed_service_warning() {
+        assert!(!rotation_due(
+            Duration::from_secs(530),
+            CONNECTION_LIMIT,
+            true
+        ));
+        assert!(rotation_due(
+            Duration::from_secs(531),
+            CONNECTION_LIMIT,
+            true
+        ));
+        assert!(!rotation_due(
+            Duration::from_secs(485),
+            CONNECTION_LIMIT,
+            false
+        ));
+        assert!(rotation_due(
+            Duration::from_secs(486),
+            CONNECTION_LIMIT,
+            false
+        ));
     }
 
     #[test]

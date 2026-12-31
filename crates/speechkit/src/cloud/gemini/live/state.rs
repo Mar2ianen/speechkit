@@ -29,6 +29,9 @@ pub(crate) struct LiveState {
     last_event: Instant,
     /// Frames submitted on the current connection.
     frames: u64,
+    replacement: bool,
+    nonzero_pcm_sent: bool,
+    input_final_after_nonzero: bool,
     /// Audio submitted on previous connections of this stream.
     offset: Duration,
     next: u64,
@@ -52,6 +55,9 @@ impl LiveState {
             finish_started: Instant::now(),
             last_event: Instant::now(),
             frames: 0,
+            replacement: false,
+            nonzero_pcm_sent: false,
+            input_final_after_nonzero: false,
             offset: Duration::ZERO,
             next: 0,
             pending: None,
@@ -66,6 +72,7 @@ impl LiveState {
     pub(crate) fn continued(&self) -> Self {
         let mut next = Self::new(self.finish_quiet, self.idle_limit);
         next.offset = self.sent_time();
+        next.replacement = self.replacement || !next.offset.is_zero();
         next.next = self.next;
         next.last_end = self.last_end;
         next
@@ -108,8 +115,9 @@ impl LiveState {
         self.frames
     }
 
-    pub(crate) fn sent(&mut self, frames: usize) {
+    pub(crate) fn sent(&mut self, frames: usize, nonzero_pcm: bool) {
         self.frames = self.frames.saturating_add(frames as u64);
+        self.nonzero_pcm_sent |= nonzero_pcm && frames != 0;
         self.last_audio = Instant::now();
     }
 
@@ -131,12 +139,22 @@ impl LiveState {
         self.closed = true;
     }
 
+    /// After reconnect, nonzero PCM with no subsequent input final is
+    /// unconfirmed continuity. Nonzero PCM is not evidence of speech; this
+    /// deliberately fails conservatively rather than silently losing text.
+    /// A valid receipt after the first nonzero PCM qualifies observation of
+    /// this connection, not coverage of every later sample.
+    pub(crate) fn needs_replacement_final(&self) -> bool {
+        self.replacement && self.nonzero_pcm_sent && !self.input_final_after_nonzero
+    }
+
     /// Quiet is an observation heuristic, not evidence that every submitted
     /// sample was transcribed. VAD and model-output completion are irrelevant
     /// to the input-final contract. A nonempty partial always needs a final.
     pub(crate) fn settled(&self, now: Instant) -> bool {
         self.finishing
             && !self.has_pending()
+            && !self.needs_replacement_final()
             && (self.frames == 0
                 || now.saturating_duration_since(self.last_event.max(self.finish_started))
                     >= self.finish_quiet)
@@ -178,6 +196,9 @@ impl LiveState {
                 return vec![AsrEvent::Partial(Partial { utterance, text })];
             }
             Event::Final(text) => {
+                // An explicit empty input final is still a receipt. A receipt
+                // observed before nonzero input cannot qualify later audio.
+                self.input_final_after_nonzero |= self.nonzero_pcm_sent;
                 let utterance = match self.pending.take() {
                     Some(utterance) => utterance,
                     None if !text.is_empty() => self.fresh(),
@@ -239,14 +260,14 @@ mod tests {
     #[test]
     fn sequential_hypotheses_and_finals_have_client_ids_and_coarse_times() {
         let mut state = state();
-        state.sent(16_000);
+        state.sent(16_000, true);
         partial(&mut state, "hel", 0);
         partial(&mut state, "hello", 0);
-        state.sent(16_000);
+        state.sent(16_000, true);
         final_at(&mut state, "Hello.", 0, 0, 2000);
         // No VAD or partial is required for a later nonempty final.
         final_at(&mut state, "Next.", 1, 2000, 2000);
-        state.sent(8_000);
+        state.sent(8_000, true);
         partial(&mut state, "last", 2);
         final_at(&mut state, "Last.", 2, 2000, 2500);
     }
@@ -254,7 +275,7 @@ mod tests {
     #[test]
     fn delayed_overlapping_vad_never_assigns_ids_or_times() {
         let mut state = state();
-        state.sent(32_000);
+        state.sent(32_000, true);
         assert!(
             state
                 .on_event(Event::ActivityStarted(Duration::ZERO))
@@ -277,7 +298,7 @@ mod tests {
                 .is_empty()
         );
         final_at(&mut state, "First receipt.", 0, 0, 2000);
-        state.sent(8_000);
+        state.sent(8_000, true);
         final_at(&mut state, "Second receipt.", 1, 2000, 2500);
         assert!(
             state
@@ -290,7 +311,7 @@ mod tests {
     #[test]
     fn matched_empty_final_retires_partial_but_orphan_empty_has_no_id() {
         let mut state = state();
-        state.sent(16_000);
+        state.sent(16_000, true);
         assert!(state.on_event(Event::Final(String::new())).is_empty());
         assert!(
             state
@@ -309,7 +330,7 @@ mod tests {
     #[test]
     fn wordless_vad_and_model_output_events_never_manufacture_segments() {
         let mut state = state();
-        state.sent(32_000);
+        state.sent(32_000, true);
         for event in [
             Event::ActivityStarted(Duration::ZERO),
             Event::ActivityEnded(Duration::from_millis(500)),
@@ -328,7 +349,7 @@ mod tests {
     #[test]
     fn pending_words_cannot_settle_on_quiet_vad_or_generation_completion() {
         let mut state = state();
-        state.sent(16_000);
+        state.sent(16_000, true);
         partial(&mut state, "unconfirmed", 0);
         for event in [
             Event::ActivityStarted(Duration::ZERO),
@@ -348,7 +369,7 @@ mod tests {
     #[test]
     fn renewed_hypothesis_after_earlier_final_stays_pending() {
         let mut state = state();
-        state.sent(16_000);
+        state.sent(16_000, true);
         final_at(&mut state, "Confirmed.", 0, 0, 1000);
         partial(&mut state, "new", 1);
         assert!(state.on_event(Event::GenerationComplete).is_empty());
@@ -361,7 +382,7 @@ mod tests {
     #[test]
     fn finishing_quiet_starts_when_end_signal_is_sent() {
         let mut state = state();
-        state.sent(16_000);
+        state.sent(16_000, true);
         state.begin_finish();
         state.finish_started = Instant::now().checked_sub(FINISH_QUIET).unwrap();
         state.last_event = state.finish_started;
@@ -374,9 +395,9 @@ mod tests {
     #[test]
     fn a_late_final_restarts_quiet_and_rotation_preserves_history_clock() {
         let mut first = state();
-        first.sent(16_000);
+        first.sent(16_000, true);
         final_at(&mut first, "One.", 0, 0, 1000);
-        first.sent(16_000);
+        first.sent(16_000, true);
         first.begin_finish();
         first.on_event(Event::ActivityStarted(Duration::from_millis(1500)));
         final_at(&mut first, "Two.", 1, 1000, 2000);
@@ -385,7 +406,7 @@ mod tests {
         let mut second = first.continued();
         assert!(!second.speaking());
         assert!(!second.has_pending());
-        second.sent(8_000);
+        second.sent(8_000, true);
         partial(&mut second, "three", 2);
         final_at(&mut second, "Three.", 2, 2000, 2500);
     }
@@ -411,5 +432,53 @@ mod tests {
         assert!(state.accepts_idle_close(Some(1008)));
         state.begin_finish();
         assert!(!state.accepts_idle_close(Some(1008)));
+    }
+    #[test]
+    fn replacement_continuity_receipt_matrix() {
+        for replacement in [false, true] {
+            for nonzero in [false, true] {
+                for receipt in [0, 1, 2, 3] {
+                    let mut state = if replacement {
+                        {
+                            let mut previous = state();
+                            previous.sent(1, false);
+                            previous.continued()
+                        }
+                    } else {
+                        state()
+                    };
+                    if receipt == 1 {
+                        state.on_event(Event::Final(String::new()));
+                    }
+                    state.sent(1600, nonzero);
+                    if receipt == 2 {
+                        state.on_event(Event::Final(String::new()));
+                    }
+                    if receipt == 3 {
+                        state.on_event(Event::Final("words".into()));
+                    }
+                    state.begin_finish();
+                    state.on_event(Event::GenerationComplete);
+                    let needs = replacement && nonzero && receipt < 2;
+                    assert_eq!(state.needs_replacement_final(), needs);
+                    assert_eq!(state.settled(Instant::now() + FINISH_QUIET), !needs);
+                }
+            }
+        }
+    }
+    #[test]
+    fn idle_reopen_without_prior_audio_is_fresh_and_final_receipt_is_connection_local() {
+        let mut fresh = state().continued().continued();
+        fresh.sent(1600, true);
+        assert!(!fresh.needs_replacement_final());
+        let mut resumed = fresh.continued();
+        resumed.sent(1600, true);
+        assert!(resumed.needs_replacement_final());
+        resumed.on_event(Event::Final("words".into()));
+        resumed.sent(1600, true);
+        assert!(!resumed.needs_replacement_final());
+        let mut again = resumed.continued();
+        again.sent(1600, true);
+        assert!(again.needs_replacement_final());
     }
 }

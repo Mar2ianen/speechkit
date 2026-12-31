@@ -39,13 +39,15 @@ pub(crate) fn setup_message(model: &str, language: Option<&str>, hints: &[String
 }
 
 /// `realtimeInput` with one chunk of 16 kHz samples.
-pub(crate) fn audio_message(samples: &[f32]) -> Value {
-    let audio = base64::engine::general_purpose::STANDARD.encode(pcm16_bytes(samples));
-    json!({
-        "realtimeInput": {
-            "audio": { "data": audio, "mimeType": "audio/pcm;rate=16000" },
-        },
-    })
+pub(crate) fn audio_message(samples: &[f32]) -> (Value, bool) {
+    let pcm = pcm16_bytes(samples);
+    // Observe the actual quantized PCM; nonzero is not a speech detector.
+    let nonzero = pcm.iter().any(|byte| *byte != 0);
+    let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
+    (
+        json!({"realtimeInput":{"audio":{"data": audio,"mimeType":"audio/pcm;rate=16000"}}}),
+        nonzero,
+    )
 }
 
 /// `realtimeInput` asking the service to finalize the speech in flight.
@@ -190,7 +192,9 @@ mod tests {
                 .is_none()
         );
 
-        let audio = audio_message(&[0.5]);
+        let (audio, nonzero) = audio_message(&[0.5]);
+        assert!(nonzero);
+        assert!(!audio_message(&[0.0, 0.000_001, -0.000_001]).1);
         assert_eq!(
             audio["realtimeInput"]["audio"]["mimeType"],
             "audio/pcm;rate=16000"

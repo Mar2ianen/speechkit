@@ -678,7 +678,7 @@ GeminiSpeech::new(config, runtime)           // batch Interactions API; TtsBacke
 // also supports smart mode (whole transcript) and a per-request timeout.
 // GeminiLiveTranscribeConfig is verbatim; with_finish_quiet configures
 // the post-send quiet observation interval, and with_timeout the service
-// wait timeout. Its with_activity_lag remains a compatibility no-op.
+// wait timeout.
 // GeminiSpeechConfig supports endpoint, voices, PCM sample rate, timeout.
 ```
 
@@ -688,8 +688,13 @@ fields. Use `VadBackend` with longer audio to split it by utterance.
 Gemini Live normally paces audio at real time, including file input, with
 bounded catch-up after reconnect. Allow for playback duration in the caller's
 session deadline. The live finish quiet interval observes late responses,
-not an explicit end-of-stream service acknowledgement. Final transcripts
-are committed in arrival order, with approximate segment times from the
+not an explicit end-of-stream service acknowledgement. By default the local
+connection budget is nine minutes, before the service's ten-minute limit.
+After reconnect, nonzero PCM without a subsequent input final receipt fails
+retryably and retains confirmed history rather than silently succeeding. This
+is a conservative connection-level uncertainty check: a receipt after the first
+nonzero PCM does not certify every subsequent sample, and nonzero PCM is not a
+speech detector. Final transcripts are committed in arrival order, with approximate segment times from the
 previous committed end to the audio submitted when the receipt arrives.
 Partials share a client ID until the next final (an explicit empty final
 can retire a partial). These are not speech-aligned utterances or timestamps.

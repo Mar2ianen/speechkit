@@ -10,7 +10,7 @@ use std::{
 use speechkit::Secret;
 use speechkit::server::{RunningServer, Server};
 
-use crate::{BackendFactory, CliError, ServeArgs};
+use crate::{BackendFactory, BackendKind, CliError, ServeArgs};
 
 /// A server started by [`serve`], running on its own runtime.
 pub struct ServeHandle {
@@ -80,13 +80,18 @@ fn is_loopback(addresses: &[SocketAddr]) -> bool {
 ///
 /// # Errors
 ///
-/// A usage error for a missing token variable or a bind address that does
-/// not resolve, or any error building the backend or binding the address.
+/// A usage error for unsupported Gemini hotwords, a missing token variable,
+/// or a bind address that does not resolve, or any error building the backend or binding the address.
 pub fn serve(
     args: &ServeArgs,
     backends: &dyn BackendFactory,
     stderr: &mut dyn Write,
 ) -> Result<ServeHandle, CliError> {
+    if args.backend.backend == BackendKind::Gemini && !args.backend.hotwords.is_empty() {
+        return Err(CliError::usage(
+            "--hotwords is not supported with Gemini by serve",
+        ));
+    }
     let auth = match &args.auth_token_env {
         Some(var) => Some(Secret::from_env(var).map_err(|e| CliError::usage(e.to_string()))?),
         None => None,

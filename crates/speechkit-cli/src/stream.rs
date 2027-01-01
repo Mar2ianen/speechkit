@@ -37,7 +37,7 @@ pub(crate) fn stream(
     let transcript = transcribe::with_progress(
         &engine,
         audio.sample_rate,
-        transcribe::options(&args.backend),
+        transcribe::options(&args.backend, engine.capabilities().accepts_hints),
         stderr,
         interactive,
         deadline,

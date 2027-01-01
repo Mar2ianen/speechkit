@@ -78,6 +78,8 @@ pub enum BackendKind {
     OpenaiRealtime,
     /// DashScope real-time recognition over WebSocket.
     Dashscope,
+    /// Gemini batch transcription over the Interactions API.
+    Gemini,
 }
 
 /// Which backend to run, and how.
@@ -96,14 +98,14 @@ pub struct BackendArgs {
     /// The model family, for flat layouts: sense-voice, paraformer, firered-ctc, ...
     #[arg(long)]
     pub family: Option<String>,
-    /// The silero VAD model file (sherpa-offline; optional for openai-http).
+    /// The silero VAD model file (sherpa-offline; optional for openai-http and gemini).
     #[arg(long)]
     pub vad: Option<PathBuf>,
     /// A punctuation model directory.
     #[arg(long)]
     pub punct: Option<PathBuf>,
     /// Phrases to favor, comma-separated: decoding bias for transducers,
-    /// prompt hints for qwen3-asr and funasr-nano.
+    /// prompt hints for qwen3-asr, funasr-nano, and gemini (not Gemini serve).
     #[arg(long, value_delimiter = ',')]
     pub hotwords: Vec<String>,
     /// Inference threads (sherpa backends).
@@ -129,6 +131,8 @@ pub enum TtsBackendKind {
     Openai,
     /// DashScope speech synthesis over WebSocket.
     Dashscope,
+    /// Gemini speech synthesis over the Interactions API.
+    Gemini,
 }
 
 /// Which synthesis backend to run, and how.
@@ -219,7 +223,7 @@ pub struct TranscribeArgs {
     /// The output format.
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
-    /// Give up after this many seconds.
+    /// Whole-session timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub timeout: u64,
 }
@@ -238,7 +242,7 @@ pub struct StreamArgs {
     /// The output format.
     #[arg(long, value_enum, default_value = "text")]
     pub format: OutputFormat,
-    /// Give up after this many seconds.
+    /// Whole-session timeout in seconds.
     #[arg(long, default_value_t = 600)]
     pub timeout: u64,
 }

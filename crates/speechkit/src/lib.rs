@@ -30,7 +30,7 @@ pub mod bench {
 #[cfg(feature = "sherpa")]
 pub mod sherpa;
 
-#[cfg(any(feature = "openai", feature = "dashscope"))]
+#[cfg(any(feature = "openai", feature = "dashscope", feature = "gemini"))]
 pub mod cloud;
 
 // Left out of loom builds: `speech::sync` swaps in loom's locks there, and

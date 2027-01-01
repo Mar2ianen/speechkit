@@ -4,7 +4,7 @@ speechkit is a Rust library for speech recognition (ASR) and speech
 synthesis (TTS). It covers:
 
 - local models (sherpa-onnx);
-- cloud services (OpenAI and DashScope);
+- cloud services (OpenAI, DashScope, and Gemini);
 - microphones and speakers;
 - an OpenAI-compatible HTTP server.
 
@@ -136,7 +136,7 @@ depends on another.
 | `decode`              | FLAC, MP3, AAC, Ogg, and Matroska files                                      |
 | `sherpa`              | Local models with sherpa-onnx, linked statically                             |
 | `sherpa-shared`       | sherpa-onnx linked dynamically, for CUDA or CoreML builds                    |
-| `openai`, `dashscope` | Cloud services                                                               |
+| `openai`, `dashscope`, `gemini` | Cloud services                                                               |
 | `devices`             | Microphones and speakers                                                     |
 | `server`              | The OpenAI-compatible HTTP server                                            |
 | `serde`               | serde for the public data types                                              |
@@ -640,6 +640,7 @@ Where speech activity comes from:
 | `VadBackend`, including `OpenAiTranscription` behind a VAD | Its `Vad`.                                                                                                                                                            |
 | `OpenAiRealtime`                                           | The service's voice detection (`input_audio_buffer.speech_started` and `speech_stopped`). This is on by default.                                                      |
 | `DashScopeAsr`                                             | The service's sentence boundaries.                                                                                                                                    |
+| `GeminiTranscribe`                                         | None. Batch transcription reports a final transcript; wrap it with a VAD for speech activity and utterance-by-utterance recognition. |
 | `sherpa::process::IsolatedAsr`                             | The model in the worker.                                                                                                                                              |
 
 A backend that can't report activity says so in its capabilities. Then
@@ -658,15 +659,28 @@ OpenAiTranscription::new(config, runtime)     // file transcription over HTTP: a
 OpenAiRealtime::new(config, runtime)          // streaming; the service reports speech activity
 OpenAiSpeech::new(config, runtime)            // a TtsBackend
 DashScopeAsr::new(config, runtime) / DashScopeTts::new(config, runtime)
+GeminiTranscribe::new(config, runtime)       // batch Interactions API; AsrBackend
+                                             // and OfflineRecognizer behind a VAD
+GeminiSpeech::new(config, runtime)           // batch Interactions API; TtsBackend
+
 // Each config's new() takes what the service requires: a model, and an API
 // key (a Secret) where the service always needs one. A with_ covers the
 // rest: the endpoint, a key for servers that take one, a timeout for each
-// network call, and, for the streaming services, with_activity_lag: how far
-// behind the audio the service may report speech (default 1 s).
+// network call, and, for activity-reporting streaming services,
+// with_activity_lag: how far behind the audio the service may report speech (default 1 s).
 // DashScopeTtsConfig::new also takes the voice list, a Vec<Voice>: the
 // service cannot list its voices and no default list fits every model, so it
 // is required, and DashScopeTts::new rejects an empty list.
+// Gemini configs require a model and API key. GeminiTranscribeConfig
+// accepts language and session vocabulary hints,
+// and supports smart mode (whole transcript, including spoken editing commands)
+// and a per-request timeout.
+// GeminiSpeechConfig supports endpoint, voices, PCM sample rate, timeout.
 ```
+
+Gemini batch does not report partials or activity. Its inline request is
+limited to 20 MB (20,000,000 bytes), including base64 audio and all JSON
+fields. Use `VadBackend` with longer audio to split it by utterance.
 
 ### Server (`speechkit::server`)
 

@@ -53,3 +53,17 @@ speechkit speak "The quick brown fox jumps over the lazy dog." --backend sherpa 
 | | Linux | | not run | |
 | 2026-09-24 | macOS 15.7 (Intel x86_64) | MacBook Pro built-in speakers (stereo, 44.1 kHz) | partial: 1–5, 8 pass | Piper amy-low (16 kHz). 5: no underrun could be triggered with 16 busy loops on 8 cores; playback stayed smooth. 6 and 7 not run (no USB output device, no way to remove the built-in output). |
 | | Windows | | not run | |
+
+## Explicit Gemini cloud smoke tests
+
+These two tests use the real service and are not part of the key-free
+Models workflow. With an authorized `GEMINI_API_KEY` already in your
+environment and the network available, select them explicitly:
+
+```sh
+cargo test -p speechkit --features gemini --test gemini_batch live_gemini_batch -- --ignored --exact
+cargo test -p speechkit --features gemini --test gemini_speech live_gemini_speech -- --ignored --exact
+```
+
+Each explicitly selected test fails if the key is missing or blank; this
+is not a successful live-service check. Ordinary tests use local mocks.

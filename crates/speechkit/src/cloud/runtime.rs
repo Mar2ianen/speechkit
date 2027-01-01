@@ -80,7 +80,7 @@ impl CloudRuntime {
 
     /// Runs `future` to completion from a thread outside the runtime.
     #[cfg_attr(
-        not(any(feature = "openai", feature = "dashscope")),
+        not(any(feature = "openai", feature = "dashscope", feature = "gemini")),
         expect(dead_code, reason = "only the backends block on the runtime")
     )]
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {

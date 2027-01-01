@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "openai")]
+#[cfg(any(feature = "openai", feature = "gemini"))]
 pub(crate) use wav::encode_samples;
 pub use wav::encode_wav;
 #[cfg(any(feature = "server", feature = "openai", feature = "dashscope"))]

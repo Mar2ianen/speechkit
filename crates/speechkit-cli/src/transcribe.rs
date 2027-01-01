@@ -12,19 +12,25 @@ use speechkit::{
 };
 
 use crate::{
-    BackendArgs, BackendFactory, CliError, TranscribeArgs, args::deadline_after, output, progress,
+    BackendArgs, BackendFactory, BackendKind, CliError, TranscribeArgs, args::deadline_after,
+    output, progress,
 };
 
 pub(crate) fn load(path: &std::path::Path) -> Result<AudioBuffer, CliError> {
     Ok(audio::read(path, DecodeLimits::default())?)
 }
 
-pub(crate) fn options(backend: &BackendArgs) -> AsrOptions {
-    let options = AsrOptions::default();
-    match &backend.language {
-        Some(language) => options.with_language(language),
-        None => options,
+pub(crate) fn options(backend: &BackendArgs, accepts_hints: bool) -> AsrOptions {
+    let mut options = AsrOptions::default();
+    if let Some(language) = &backend.language {
+        options = options.with_language(language);
     }
+    // Sherpa already consumes hotwords in its model configuration. Gemini
+    // accepts session vocabulary; leave the other providers unchanged.
+    if accepts_hints && matches!(backend.backend, BackendKind::Gemini) {
+        options = options.with_hints(backend.hotwords.iter().map(String::as_str));
+    }
+    options
 }
 
 /// Runs `feed` against a session for audio at `rate` while its progress is
@@ -68,7 +74,7 @@ pub(crate) fn transcribe(
     let transcript = with_progress(
         &engine,
         audio.sample_rate,
-        options(&args.backend),
+        options(&args.backend, engine.capabilities().accepts_hints),
         stderr,
         interactive,
         deadline,
@@ -99,4 +105,49 @@ pub(crate) fn transcribe(
         },
     )?;
     Ok(output::print(&transcript, args.format, stdout)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Command};
+
+    #[test]
+    fn hotwords_follow_gemini_hint_capability_without_changing_other_providers() {
+        for (name, gemini) in [
+            ("gemini", true),
+            ("sherpa-streaming", false),
+            ("sherpa-offline", false),
+            ("openai-http", false),
+            ("openai-realtime", false),
+            ("dashscope", false),
+        ] {
+            let cli = Cli::try_parse_from([
+                "speechkit",
+                "transcribe",
+                "synthetic.wav",
+                "--backend",
+                name,
+                "--language",
+                "ru-RU",
+                "--hotwords",
+                "speechkit,имя",
+            ])
+            .unwrap();
+            let Command::Transcribe(args) = cli.command else {
+                unreachable!()
+            };
+            for accepts_hints in [false, true] {
+                let opts = options(&args.backend, accepts_hints);
+                assert_eq!(opts.language.as_deref(), Some("ru-RU"));
+                if gemini && accepts_hints {
+                    assert_eq!(opts.hints, ["speechkit", "имя"]);
+                } else {
+                    assert!(opts.hints.is_empty());
+                }
+            }
+        }
+    }
 }

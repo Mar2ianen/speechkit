@@ -29,7 +29,13 @@ jobs:
           free -h | head -2
       - uses: ./.github/actions/native
       - run: cargo xtask fetch-fixtures
-      - run: cargo test --workspace --all-features --no-fail-fast -- --ignored
+      # The Gemini real-service smokes are intentionally credentialed manual tests.
+      # An explicitly selected smoke fails if its key is missing; the key-free
+      # model job runs all other ignored tests, excluding only these names.
+      - name: Run ignored model tests (Gemini real-service smokes are manual)
+        run: >-
+          cargo test --workspace --all-features --no-fail-fast -- --ignored --exact
+          --skip live_gemini_batch --skip live_gemini_speech
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
       # The latency tests already ran above; rerun them showing their output,

@@ -38,6 +38,14 @@ Exit codes: 0 success, 2 usage error, 3 invalid input (a bad file, model, or opt
 
 `stream` (default `false`) asks for server-sent events, so partial results appear as the server sends them.
 
+For Gemini batch ASR, set `SPEECHKIT_API_KEY` and provide a JSON config:
+
+```json
+{ "model": "your-transcription-model", "language": "ru-RU", "timeout_secs": 180 }
+```
+
+Use `--backend gemini` with the required model and optional endpoint (API root), language, timeout_secs and smart (defaults to false). `--language` overrides the configured language; `--hotwords` passes comma-separated vocabulary hints. Choose `--vad FILE` for speech-aligned utterances and turns.
+
 For synthesis, `--config` for `openai` needs the base URL and model. `voices` (OpenAI's own by default) and `sample_rate` (the PCM rate, for servers other than OpenAI) are optional:
 
 ```json
@@ -55,3 +63,11 @@ and for `dashscope` the model and its voices, the first being the default:
 ```json
 { "model": "cosyvoice-v2", "voices": ["longxiaochun_v2"] }
 ```
+
+For Gemini speech synthesis, use `speechkit speak --backend gemini --config gemini-tts.json --out speech.wav "Text"` with `SPEECHKIT_API_KEY` and a JSON config:
+
+```json
+{ "model": "your-speech-model", "voices": ["Kore"], "sample_rate": 24000 }
+```
+
+Only `model` is required. Optional `endpoint` is the API root, `voices` selects offered voices (prebuilt list with Kore first by default), `sample_rate` is the returned PCM rate (default 24000), and `timeout_secs` limits the whole provider request (default 30).

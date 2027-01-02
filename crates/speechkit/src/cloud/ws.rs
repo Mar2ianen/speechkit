@@ -134,24 +134,67 @@ pub(crate) enum Incoming {
     ),
 }
 
+/// A socket termination retains its structured close code separately from the
+/// sanitized error; protocol and transport failures are not peer close frames.
+pub(crate) struct SocketEnd {
+    error: SpeechError,
+    pub(crate) close_code: Option<u16>,
+}
+
+impl SocketEnd {
+    /// Code 1008 can denote a timeout after a session is established,
+    /// but before setup it can be a permanent authentication or policy
+    /// rejection. This only changes reporting, never accepts the close or
+    /// retries the operation. Explicit structured errors remain unchanged.
+    fn into_error(self, setup_complete: bool) -> SpeechError {
+        let mut error = self.error;
+        if setup_complete
+            && self.close_code == Some(1008)
+            && let SpeechError::Backend { retryable, .. } = &mut error
+        {
+            *retryable = true;
+        }
+        error
+    }
+}
+
+impl From<SpeechError> for SocketEnd {
+    fn from(error: SpeechError) -> Self {
+        Self {
+            error,
+            close_code: None,
+        }
+    }
+}
+
 /// Decodes what the socket yielded: `Ok(None)` for a control frame, which
 /// tungstenite answers itself, and an error once the connection ends.
 fn decode(
     backend: &'static str,
     message: Option<Result<Message, WsError>>,
-) -> Result<Option<Incoming>, SpeechError> {
+) -> Result<Option<Incoming>, SocketEnd> {
     match message {
-        None => Err(SpeechError::backend(backend, true, "the connection closed")),
-        Some(Err(error)) => Err(failure(backend, &error)),
+        None => Err(SpeechError::backend(backend, true, "the connection closed").into()),
+        Some(Err(error)) => Err(failure(backend, &error).into()),
         Some(Ok(Message::Text(text))) => serde_json::from_str(&text)
             .map(|value| Some(Incoming::Json(value)))
-            .map_err(|_| SpeechError::backend(backend, false, "a message is not valid JSON")),
+            .map_err(|_| {
+                SpeechError::backend(backend, false, "a message is not valid JSON").into()
+            }),
         Some(Ok(Message::Binary(bytes))) => Ok(Some(Incoming::Binary(bytes.to_vec()))),
-        Some(Ok(Message::Close(_))) => Err(SpeechError::backend(
-            backend,
-            true,
-            "the server closed the connection",
-        )),
+        Some(Ok(Message::Close(frame))) => {
+            // Never reflect peer-provided close reason text.
+            let code = frame.map(|frame| u16::from(frame.code));
+            let retryable = !matches!(code, Some(1002 | 1003 | 1007 | 1008 | 1009 | 1010));
+            let message = code.map_or_else(
+                || "the server closed the connection".to_owned(),
+                |code| format!("the server closed the connection (code {code})"),
+            );
+            Err(SocketEnd {
+                error: SpeechError::backend(backend, retryable, message),
+                close_code: code,
+            })
+        }
         Some(Ok(_)) => Ok(None),
     }
 }
@@ -187,6 +230,8 @@ pub(crate) struct Ws {
     runtime: CloudRuntime,
     socket: Option<Socket>,
     backend: &'static str,
+    /// At least one task was acknowledged on this socket.
+    setup_complete: bool,
 }
 
 #[cfg_attr(
@@ -247,6 +292,7 @@ impl Ws {
             runtime,
             socket: Some(socket),
             backend,
+            setup_complete: false,
         })
     }
 
@@ -301,7 +347,13 @@ impl Ws {
         if matches!(message, Some(Ok(Message::Close(_)))) {
             self.socket = None;
         }
-        decode(backend, message)
+        decode(backend, message).map_err(|end| end.into_error(self.setup_complete))
+    }
+
+    /// Records that a task was acknowledged on the current connection.
+    /// The socket can be reused by subsequent tasks.
+    pub(crate) fn acknowledge_setup(&mut self) {
+        self.setup_complete = true;
     }
 
     /// Closes the connection politely, ignoring failures.
@@ -322,6 +374,12 @@ pub(crate) trait Handler: Send + 'static {
 
     /// Whether the connection may end now without it being an error.
     fn may_close(&self) -> bool;
+
+    /// Whether the service has acknowledged setup on this connection.
+    /// Transport upgrade alone is not setup acknowledgement.
+    fn setup_complete(&self) -> bool {
+        false
+    }
 
     /// The connection ended with `error`, between calls or in one.
     fn failed(&mut self, error: &SpeechError);
@@ -354,6 +412,9 @@ impl<H> Reader<H> {
         H: Handler,
     {
         let mut state = self.lock();
+        if state.dropped {
+            return;
+        }
         state.handler.failed(&error);
         state.error = Some(error);
         state.ended = true;
@@ -365,7 +426,7 @@ impl<H> Reader<H> {
 impl<H: Handler> Reader<H> {
     /// Hands one message, or the error that ended the connection, to the
     /// handler. Returns whether the connection has ended.
-    fn handle(&self, message: Result<Incoming, SpeechError>) -> bool {
+    fn handle(&self, message: Result<Incoming, SocketEnd>) -> bool {
         let mut state = self.lock();
         if state.dropped {
             return true;
@@ -375,7 +436,7 @@ impl<H: Handler> Reader<H> {
         let outcome = match message {
             Ok(message) => state.handler.on_message(message),
             Err(_) if state.handler.may_close() => Ok(()),
-            Err(error) => Err(error),
+            Err(end) => Err(end.into_error(state.handler.setup_complete())),
         };
         let failed = outcome.is_err();
         if let Err(error) = outcome {
@@ -720,6 +781,58 @@ mod tests {
             done_rx.recv_timeout(CLOSE_WAIT * 5).is_ok(),
             "dropping waited on a peer that stopped reading"
         );
+    }
+
+    #[test]
+    fn close_retryability_respects_phase_and_exact_peer_code() {
+        for setup_complete in [false, true] {
+            for (code, expected) in [
+                (1000, true),
+                (1001, true),
+                (1002, false),
+                (1003, false),
+                (1007, false),
+                (1008, setup_complete),
+                (1009, false),
+                (1010, false),
+                (1011, true),
+            ] {
+                let frame = CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "peer-private-marker".into(),
+                };
+                let end =
+                    decode("b", Some(Ok(Message::Close(Some(frame))))).expect_err("peer close");
+                assert_eq!(end.close_code, Some(code));
+                let error = end.into_error(setup_complete);
+                assert_eq!(
+                    error.retryable(),
+                    expected,
+                    "code {code}, setup {setup_complete}"
+                );
+                let detail = std::error::Error::source(&error).unwrap().to_string();
+                assert!(detail.contains(&format!("code {code}")));
+                assert!(!format!("{error:?} {detail}").contains("peer-private-marker"));
+            }
+
+            // Structured backend failure carries no peer-close identity,
+            // so an acknowledged session cannot reinterpret it.
+            let error = SocketEnd::from(SpeechError::backend("b", false, "denied"))
+                .into_error(setup_complete);
+            assert!(!error.retryable());
+
+            // HTTP authentication refusal remains permanent, including
+            // while attempting to establish a later connection.
+            for status in [401_u16, 403] {
+                let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(status)
+                    .body(None)
+                    .unwrap();
+                let error = SocketEnd::from(failure("b", &WsError::Http(response.into())))
+                    .into_error(setup_complete);
+                assert!(!error.retryable());
+            }
+        }
     }
 
     #[test]

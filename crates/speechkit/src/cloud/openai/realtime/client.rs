@@ -342,6 +342,10 @@ impl Handler for Session {
         self.state.phase() == Phase::Closed
     }
 
+    fn setup_complete(&self) -> bool {
+        self.state.phase() != Phase::Connecting
+    }
+
     fn failed(&mut self, error: &SpeechError) {
         self.events.fail(error.clone());
     }

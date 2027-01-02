@@ -166,6 +166,8 @@ SpeechError                                   // non_exhaustive; Clone
     Backend { backend, retryable, source }    // source() is the backend's own error
     retryable() -> bool                       // Capacity, network errors, HTTP 408, 429,
                                               // and 5xx, and a crashed worker
+                                              // WebSocket close 1008: permanent before setup
+                                              // is acknowledged, retryable after
 
 Secret::new(value) / Secret::from_env(name)   // an API key or token; prints as Secret(***)
 Flow { Continue, Stop }                       // what a backend's sink answers

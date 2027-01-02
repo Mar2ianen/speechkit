@@ -190,6 +190,10 @@ impl Handler for Task {
         self.state.phase() == Phase::Finished
     }
 
+    fn setup_complete(&self) -> bool {
+        self.state.phase() != Phase::Starting
+    }
+
     fn failed(&mut self, error: &SpeechError) {
         self.events.fail(error.clone());
     }

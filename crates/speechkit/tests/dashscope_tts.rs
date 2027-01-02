@@ -8,23 +8,42 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use speechkit::cloud::{CloudRuntime, DashScopeTts, DashScopeTtsConfig};
 use speechkit::{
-    SampleRate, Secret, SpeechError,
-    tts::{TtsEngine, TtsOptions, Voice},
+    Flow, SampleRate, Secret, SpeechError,
+    tts::{TtsBackend, TtsEngine, TtsOptions, Voice},
 };
 use speechkit_testkit::{contract::tts::run_tts_contract, secs};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{CloseFrame, frame::coding::CloseCode},
+};
 
 /// Samples of audio the server makes per character of text.
 const PER_CHAR: usize = 100;
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Normal,
+    CloseBeforeSetup(u16),
+    CloseAfterSetup(u16),
+    CloseBeforeLaterTask,
+}
+
+fn peer_close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::from(code),
+        reason: "peer-private-marker".into(),
+    }))
+}
+
 /// Emulates synthesis tasks on one connection: for each task, audio
 /// proportional to the text, in frames that split samples in half, then
 /// `task-finished`. Text containing `FAIL` fails the task instead.
-async fn connection(stream: tokio::net::TcpStream) {
+async fn connection(stream: tokio::net::TcpStream, mode: Mode) {
     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
     let mut text = String::new();
+    let mut tasks_started = 0;
     while let Some(Ok(message)) = ws.next().await {
         let Message::Text(message) = message else {
             continue;
@@ -34,6 +53,15 @@ async fn connection(stream: tokio::net::TcpStream) {
         let mut replies = Vec::new();
         match request["header"]["action"].as_str().unwrap() {
             "run-task" => {
+                if let Mode::CloseBeforeSetup(code) = mode {
+                    let _ = ws.send(peer_close(code)).await;
+                    return;
+                }
+                if matches!(mode, Mode::CloseBeforeLaterTask) && tasks_started != 0 {
+                    let _ = ws.send(peer_close(1008)).await;
+                    return;
+                }
+                tasks_started += 1;
                 assert_eq!(request["payload"]["parameters"]["format"], "pcm");
                 text.clear();
                 replies.push(Message::Text(
@@ -51,6 +79,10 @@ async fn connection(stream: tokio::net::TcpStream) {
                 text.push_str(request["payload"]["input"]["text"].as_str().unwrap());
             }
             "finish-task" => {
+                if let Mode::CloseAfterSetup(code) = mode {
+                    let _ = ws.send(peer_close(code)).await;
+                    return;
+                }
                 if text.contains("FAIL") {
                     replies.push(Message::Text(
                         json!({"header": {"event": "task-failed", "task_id": task_id,
@@ -93,6 +125,10 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_mode(Mode::Normal)
+}
+
+fn server_mode(mode: Mode) -> Server {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -107,7 +143,7 @@ fn server() -> Server {
     );
     runtime.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(connection(stream));
+            tokio::spawn(connection(stream, mode));
         }
     });
     Server {
@@ -217,4 +253,59 @@ fn live_dashscope_tts() {
         "{} samples",
         audio.samples.len()
     );
+}
+
+#[test]
+fn peer_close_retryability_depends_on_acknowledged_setup() {
+    for code in [1007, 1008, 1011] {
+        for after_setup in [false, true] {
+            let mode = if after_setup {
+                Mode::CloseAfterSetup(code)
+            } else {
+                Mode::CloseBeforeSetup(code)
+            };
+            let server = server_mode(mode);
+            let engine = engine(&server.url, &CloudRuntime::owned(1).unwrap());
+            let failure = engine
+                .synthesize("one task", TtsOptions::default(), secs(10))
+                .unwrap_err();
+            let error = failure.error;
+            assert_eq!(
+                error.retryable(),
+                code == 1011 || (after_setup && code == 1008),
+                "close code {code}, acknowledged setup {after_setup}"
+            );
+            let detail = std::error::Error::source(&error).unwrap().to_string();
+            assert!(detail.contains(&format!("code {code}")), "{detail}");
+            assert!(!format!("{error:?} {detail}").contains("peer-private-marker"));
+        }
+    }
+}
+
+#[test]
+fn close_between_tasks_retains_connection_setup_history() {
+    let server = server_mode(Mode::CloseBeforeLaterTask);
+    let config = DashScopeTtsConfig::new(
+        "cosyvoice-v2",
+        Arc::new(Secret::new("sk-test")),
+        vec![Voice::new("v")],
+    )
+    .with_endpoint(&server.url)
+    .with_timeout(Duration::from_secs(2));
+    let backend = DashScopeTts::new(config, CloudRuntime::owned(1).unwrap()).unwrap();
+    let mut stream = backend.open(&TtsOptions::default()).unwrap();
+    let mut frames = 0;
+    stream
+        .synthesize("first", &mut |samples| {
+            frames += samples.len();
+            Flow::Continue
+        })
+        .unwrap();
+    assert!(frames > 0);
+    let error = stream
+        .synthesize("second", &mut |_| Flow::Continue)
+        .unwrap_err();
+    assert!(error.retryable(), "setup was acknowledged on this socket");
+    let detail = std::error::Error::source(&error).unwrap().to_string();
+    assert!(detail.contains("code 1008"), "{detail}");
 }

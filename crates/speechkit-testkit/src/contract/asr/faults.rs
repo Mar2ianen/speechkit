@@ -8,7 +8,10 @@ use std::{
 
 use speechkit::{
     AudioBuffer, SpeechError,
-    asr::{AsrEngine, AsrLimits, AsrOptions, AsrResult, AsrUpdate, PushErrorKind},
+    asr::{
+        AsrEngine, AsrLimits, AsrOptions, AsrResult, AsrUpdate, LiveTranscript, PushErrorKind,
+        UtteranceId,
+    },
     vad::{EnergyVad, EnergyVadConfig, VadBackend},
 };
 
@@ -128,8 +131,8 @@ pub fn a04_failure_keeps_confirmed() {
     assert!(failure.confirmed.duration >= Duration::from_millis(200));
 }
 
-/// A-05: partials merge by utterance, segments come in order, and a late
-/// reader catches up without repeats.
+/// A-05: partials merge or clear by utterance, segments come in order,
+/// and a late reader catches up without repeats.
 pub fn a05_readers() {
     let fake = FakeAsr::new(
         Script::new()
@@ -169,6 +172,38 @@ pub fn a05_readers() {
     assert_eq!(segment_count, 2, "none repeated");
     assert!(transcript.segments[0].end <= transcript.segments[1].end);
     assert!(transcript.segments[0].utterance < transcript.segments[1].utterance);
+
+    let fake = FakeAsr::new(
+        Script::new()
+            .then(Trigger::AfterSamples(1_600), Step::Partial(0, "wrong"))
+            .then(Trigger::AfterSamples(3_200), Step::Segment(0, " "))
+            .then(Trigger::AfterSamples(3_200), Step::Segment(1, "kept")),
+    );
+    let engine = AsrEngine::new(fake);
+    let session = engine.start(RATE, options(), secs(10)).expect("start");
+    let mut updates = session.updates();
+    let mut live = LiveTranscript::new();
+    session.push(tone(1_600), secs(10)).expect("first chunk");
+    live.apply(&updates.recv(secs(10)).expect("actual partial"));
+    assert_eq!(live.text(), "wrong");
+    session.push(tone(1_600), secs(10)).expect("second chunk");
+    let clear = updates
+        .recv(secs(10))
+        .expect("actual clear before next segment");
+    assert!(
+        matches!(&clear, AsrUpdate::Partial(p) if p.utterance == UtteranceId(0) && p.text.is_empty()),
+        "empty final must clear pending while the session is active, got {clear:?}"
+    );
+    live.apply(&clear);
+    assert!(live.text().is_empty());
+    live.apply(&updates.recv(secs(10)).expect("actual next segment"));
+    assert_eq!(live.text(), "kept");
+    let mut late = session.updates();
+    assert!(matches!(late.recv(secs(10)), Ok(AsrUpdate::Segment(s)) if s.text == "kept"));
+    let transcript = session.finish(secs(10)).expect("success");
+    assert_eq!(transcript.text(), "kept");
+    assert_eq!(transcript.segments.len(), 1);
+    assert!(matches!(late.recv(secs(10)), Ok(AsrUpdate::Closed(Ok(_)))));
 }
 
 /// A-05: a reader that never reads doesn't slow the session, and a reader
